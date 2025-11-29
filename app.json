@@ -1,0 +1,41 @@
+{
+  "expo": {
+    "name": "HR Mobile App",
+    "slug": "bms-hr-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "sdkVersion": "54.0.0",
+    "platforms": [
+      "ios",
+      "android",
+      "web"
+    ],
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#8B5CF6"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.bms.hr"
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#8B5CF6"
+      },
+      "package": "com.bms.hr"
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "description": "HR Management System - Mobile Application for Staff and Managers",
+    "extra": {
+      "eas": {
+        "projectId": "3f9b1f33-1bf4-4dc3-80df-5c21cace9e2b"
+      }
+    }
+  }
+}
