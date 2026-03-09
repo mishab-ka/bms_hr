@@ -9,11 +9,15 @@ import {
   Alert,
   StatusBar,
   AppState,
+  Platform,
+  Modal,
+  TextInput,
+  KeyboardAvoidingView,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
-import { colors, spacing } from "../../lib/colors";
+import { colors, spacing, typography } from "../../lib/colors";
 import StatCard from "../../components/StatCard";
 import ActiveTimerDisplay from "../../components/ActiveTimerDisplay";
 import { staffAPI } from "../../api/hrService";
@@ -31,6 +35,10 @@ export default function StaffDashboardScreen({
   const [clockStatus, setClockStatus] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [showAddLeadsModal, setShowAddLeadsModal] = useState(false);
+  const [bulkNumbers, setBulkNumbers] = useState("");
+  const [leadSource, setLeadSource] = useState("manual");
+  const [submitting, setSubmitting] = useState(false);
   const appState = useRef(AppState.currentState);
   const lastActivityTime = useRef(new Date());
   const inactivityTimer = useRef<NodeJS.Timeout | null>(null);
@@ -153,9 +161,12 @@ export default function StaffDashboardScreen({
 
   const handleClockInOut = async () => {
     try {
-      if (clockStatus.isClockedIn) {
+      if (clockStatus?.isClockedIn) {
+        // Clock out
         await staffAPI.clockOut(user.id);
         stopInactivityTimer();
+        // Reload data immediately to update state
+        await loadData();
         Alert.alert("Success", "Clocked out successfully");
       } else {
         // Show tracking notice on first clock in
@@ -170,29 +181,70 @@ export default function StaffDashboardScreen({
             {
               text: "Clock In",
               onPress: async () => {
-                await staffAPI.clockIn(user.id);
-                await handleAppStateChange("active");
-                lastActivityTime.current = new Date();
-                Alert.alert(
-                  "Success",
-                  "Clocked in successfully. Timer is active."
-                );
-                await loadData();
+                try {
+                  await staffAPI.clockIn(user.id);
+                  await handleAppStateChange("active");
+                  lastActivityTime.current = new Date();
+                  // Reload data immediately to update state
+                  await loadData();
+                  Alert.alert(
+                    "Success",
+                    "Clocked in successfully. Timer is active."
+                  );
+                } catch (clockInError: any) {
+                  Alert.alert(
+                    "Error",
+                    clockInError.message || "Failed to clock in"
+                  );
+                }
               },
             },
           ]
         );
         return; // Exit here to prevent double loading
       }
-      await loadData();
     } catch (error: any) {
-      Alert.alert("Error", error.message);
+      console.error("Clock in/out error:", error);
+      Alert.alert("Error", error.message || "Failed to process clock in/out");
+      // Reload data even on error to ensure state is correct
+      await loadData();
     }
   };
 
   const onRefresh = () => {
     setRefreshing(true);
     loadData();
+  };
+
+  const handleBulkAddLeads = async () => {
+    const numbers = bulkNumbers
+      .split("\n")
+      .map((n) => n.trim())
+      .filter((n) => n.length > 0);
+    if (numbers.length === 0) {
+      Alert.alert("Required", "Enter at least one phone number.");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      let successCount = 0;
+      const batchSize = 10;
+      for (let i = 0; i < numbers.length; i += batchSize) {
+        const batch = numbers.slice(i, i + batchSize);
+        await staffAPI.bulkAddLeads(user.id, batch, leadSource);
+        successCount += batch.length;
+      }
+      Alert.alert("Success", `Added ${successCount} lead(s) to your list.`);
+      setBulkNumbers("");
+      setLeadSource("manual");
+      setShowAddLeadsModal(false);
+      loadData();
+    } catch (error: any) {
+      console.error("Error adding leads:", error);
+      Alert.alert("Error", error.message || "Failed to add leads");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   if (loading) {
@@ -225,10 +277,20 @@ export default function StaffDashboardScreen({
               <Text style={styles.greeting}>Welcome back! 👋</Text>
               <Text style={styles.userName}>{user?.name || "Team Member"}</Text>
             </View>
-            <TouchableOpacity style={styles.notificationButton}>
-              <Ionicons name="notifications-outline" size={28} color="#fff" />
-              <View style={styles.notificationBadge} />
-            </TouchableOpacity>
+            <View style={styles.headerActions}>
+              <TouchableOpacity
+                style={styles.addLeadsButton}
+                onPress={() => setShowAddLeadsModal(true)}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="add-circle" size={22} color="#fff" />
+                <Text style={styles.addLeadsButtonText}>Add leads</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.notificationButton}>
+                <Ionicons name="notifications-outline" size={28} color="#fff" />
+                <View style={styles.notificationBadge} />
+              </TouchableOpacity>
+            </View>
           </View>
         </View>
 
@@ -333,10 +395,21 @@ export default function StaffDashboardScreen({
                 end={{ x: 1, y: 1 }}
                 style={styles.statGradient}
               >
-                <Ionicons name="people" size={32} color="#fff" />
+                <Ionicons name="checkmark-circle" size={32} color="#fff" />
               </LinearGradient>
-              <Text style={styles.statValue}>{stats?.leads_joined || 0}</Text>
-              <Text style={styles.statLabel}>Leads Joined</Text>
+              <Text style={styles.statValue}>
+                {(() => {
+                  const breakdown = stats?.status_breakdown;
+                  if (!breakdown || typeof breakdown !== "object") return 0;
+                  return (
+                    breakdown.conform ||
+                    breakdown.confirmed ||
+                    breakdown.joined ||
+                    0
+                  );
+                })()}
+              </Text>
+              <Text style={styles.statLabel}>Confirmed</Text>
             </TouchableOpacity>
           </View>
 
@@ -358,27 +431,27 @@ export default function StaffDashboardScreen({
 
             <TouchableOpacity style={styles.statCard} activeOpacity={0.7}>
               <LinearGradient
-                colors={["#4facfe", "#00f2fe"]}
+                colors={["#ff6b6b", "#ee5a6f"]}
                 start={{ x: 0, y: 0 }}
                 end={{ x: 1, y: 1 }}
                 style={styles.statGradient}
               >
-                <MaterialCommunityIcons
-                  name="chart-line"
-                  size={32}
-                  color="#fff"
-                />
+                <Ionicons name="close-circle" size={32} color="#fff" />
               </LinearGradient>
               <Text style={styles.statValue}>
-                {stats?.conversion_rate || 0}%
+                {(() => {
+                  const breakdown = stats?.status_breakdown;
+                  if (!breakdown || typeof breakdown !== "object") return 0;
+                  return breakdown.not_interested || 0;
+                })()}
               </Text>
-              <Text style={styles.statLabel}>Conversion</Text>
+              <Text style={styles.statLabel}>Not Interested</Text>
             </TouchableOpacity>
           </View>
         </View>
 
         {/* Quick Actions */}
-        <View style={styles.actionsSection}>
+        {/* <View style={styles.actionsSection}>
           <Text style={styles.sectionTitle}>
             <Ionicons name="flash" size={20} color={colors.text} /> Quick
             Actions
@@ -439,7 +512,126 @@ export default function StaffDashboardScreen({
               color={colors.textSecondary}
             />
           </TouchableOpacity>
-        </View>
+        </View> */}
+
+        {/* Bulk Add Leads Modal */}
+        <Modal
+          visible={showAddLeadsModal}
+          animationType="slide"
+          transparent={true}
+          onRequestClose={() => setShowAddLeadsModal(false)}
+        >
+          <KeyboardAvoidingView
+            behavior={Platform.OS === "ios" ? "padding" : "height"}
+            style={styles.modalOverlay}
+          >
+            <View style={styles.modalContent}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>
+                  <Ionicons name="add-circle" size={24} color={colors.primary} />{" "}
+                  Add Leads
+                </Text>
+                <TouchableOpacity onPress={() => setShowAddLeadsModal(false)}>
+                  <Ionicons name="close" size={28} color={colors.text} />
+                </TouchableOpacity>
+              </View>
+
+              <ScrollView
+                style={styles.modalBody}
+                showsVerticalScrollIndicator={false}
+              >
+                <Text style={styles.modalDescription}>
+                  Enter phone numbers (one per line). Leads will be added to your
+                  list. You can paste multiple numbers at once.
+                </Text>
+
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>
+                    <MaterialCommunityIcons name="source-branch" size={16} />{" "}
+                    Source
+                  </Text>
+                  <View style={styles.sourceButtons}>
+                    {[
+                      "manual",
+                      "website",
+                      "referral",
+                      "facebook",
+                      "instagram",
+                    ].map((source) => (
+                      <TouchableOpacity
+                        key={source}
+                        style={[
+                          styles.sourceButton,
+                          leadSource === source && styles.sourceButtonActive,
+                        ]}
+                        onPress={() => setLeadSource(source)}
+                      >
+                        <Text
+                          style={[
+                            styles.sourceButtonText,
+                            leadSource === source &&
+                              styles.sourceButtonTextActive,
+                          ]}
+                        >
+                          {source}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </View>
+
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>
+                    <Ionicons name="call" size={16} /> Phone Numbers *
+                  </Text>
+                  <TextInput
+                    style={styles.textArea}
+                    value={bulkNumbers}
+                    onChangeText={setBulkNumbers}
+                    placeholder={`+971501234567\n+971509876543\n+971501122334\n...`}
+                    placeholderTextColor={colors.textSecondary}
+                    multiline
+                    numberOfLines={10}
+                    textAlignVertical="top"
+                  />
+                  <Text style={styles.helperText}>
+                    {bulkNumbers.split("\n").filter((n) => n.trim()).length}{" "}
+                    numbers entered
+                  </Text>
+                </View>
+              </ScrollView>
+
+              <View style={styles.modalFooter}>
+                <TouchableOpacity
+                  style={styles.submitButton}
+                  onPress={handleBulkAddLeads}
+                  disabled={submitting}
+                  activeOpacity={0.8}
+                >
+                  <LinearGradient
+                    colors={["#667eea", "#764ba2"]}
+                    start={{ x: 0, y: 0 }}
+                    end={{ x: 1, y: 0 }}
+                    style={styles.submitButtonGradient}
+                  >
+                    {submitting ? (
+                      <Text style={styles.submitButtonText}>Adding...</Text>
+                    ) : (
+                      <>
+                        <Ionicons
+                          name="checkmark-circle"
+                          size={20}
+                          color="#fff"
+                        />
+                        <Text style={styles.submitButtonText}>Add Leads</Text>
+                      </>
+                    )}
+                  </LinearGradient>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
+        </Modal>
       </ScrollView>
     </SafeAreaView>
   );
@@ -449,7 +641,7 @@ const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
     backgroundColor: "#8B5CF6",
-    paddingBottom: 20,
+    paddingBottom: Platform.OS === "android" ? 16 : 20,
   },
   container: {
     flex: 1,
@@ -483,16 +675,35 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   greeting: {
-    fontSize: 16,
+    fontSize: Platform.OS === "android" ? 14 : 16,
     color: "#ffffff",
     opacity: 0.9,
-    marginBottom: 4,
+    marginBottom: Platform.OS === "android" ? 3 : 4,
     fontWeight: "500",
   },
   userName: {
-    fontSize: 28,
+    fontSize: Platform.OS === "android" ? 24 : 28,
     fontWeight: "700",
     color: "#ffffff",
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  addLeadsButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "rgba(255,255,255,0.25)",
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 20,
+    gap: 6,
+  },
+  addLeadsButtonText: {
+    color: "#fff",
+    fontSize: 14,
+    fontWeight: "600",
   },
   notificationButton: {
     position: "relative",
@@ -515,7 +726,7 @@ const styles = StyleSheet.create({
     backgroundColor: "#ffffff",
     marginHorizontal: spacing.lg,
     marginTop: -spacing.xl - spacing.md,
-    borderRadius: 20,
+    borderRadius: Platform.OS === "android" ? 16 : 20,
     padding: spacing.lg,
     shadowColor: "#000",
     shadowOffset: { width: 0, height: 4 },
@@ -537,7 +748,7 @@ const styles = StyleSheet.create({
     marginRight: spacing.sm,
   },
   clockCardTitle: {
-    fontSize: 20,
+    fontSize: Platform.OS === "android" ? 18 : 20,
     fontWeight: "700",
     color: colors.text,
   },
@@ -557,7 +768,7 @@ const styles = StyleSheet.create({
     marginRight: spacing.xs,
   },
   statusBadgeText: {
-    fontSize: 12,
+    fontSize: Platform.OS === "android" ? 11 : 12,
     fontWeight: "600",
     color: "#155724",
   },
@@ -567,7 +778,7 @@ const styles = StyleSheet.create({
   },
   timerLabel: {
     marginTop: spacing.sm,
-    fontSize: 14,
+    fontSize: Platform.OS === "android" ? 12 : 14,
     color: colors.textSecondary,
     fontWeight: "500",
   },
@@ -577,7 +788,7 @@ const styles = StyleSheet.create({
   },
   notClockedText: {
     marginTop: spacing.md,
-    fontSize: 16,
+    fontSize: Platform.OS === "android" ? 14 : 16,
     color: colors.textSecondary,
     fontWeight: "500",
   },
@@ -598,7 +809,7 @@ const styles = StyleSheet.create({
   },
   clockButtonText: {
     color: "#ffffff",
-    fontSize: 18,
+    fontSize: Platform.OS === "android" ? 16 : 18,
     fontWeight: "700",
   },
 
@@ -608,7 +819,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.lg,
   },
   sectionTitle: {
-    fontSize: 20,
+    fontSize: Platform.OS === "android" ? 18 : 20,
     fontWeight: "700",
     color: colors.text,
     marginBottom: spacing.md,
@@ -633,21 +844,21 @@ const styles = StyleSheet.create({
     elevation: 3,
   },
   statGradient: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
+    width: Platform.OS === "android" ? 52 : 60,
+    height: Platform.OS === "android" ? 52 : 60,
+    borderRadius: Platform.OS === "android" ? 26 : 30,
     justifyContent: "center",
     alignItems: "center",
     marginBottom: spacing.sm,
   },
   statValue: {
-    fontSize: 28,
+    fontSize: Platform.OS === "android" ? 24 : 28,
     fontWeight: "700",
     color: colors.text,
-    marginBottom: 4,
+    marginBottom: Platform.OS === "android" ? 3 : 4,
   },
   statLabel: {
-    fontSize: 13,
+    fontSize: Platform.OS === "android" ? 11 : 13,
     color: colors.textSecondary,
     fontWeight: "500",
     textAlign: "center",
@@ -673,9 +884,9 @@ const styles = StyleSheet.create({
     elevation: 3,
   },
   actionIconContainer: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
+    width: Platform.OS === "android" ? 48 : 56,
+    height: Platform.OS === "android" ? 48 : 56,
+    borderRadius: Platform.OS === "android" ? 24 : 28,
     justifyContent: "center",
     alignItems: "center",
     marginRight: spacing.md,
@@ -684,14 +895,122 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   actionTitle: {
-    fontSize: 17,
+    fontSize: Platform.OS === "android" ? 15 : 17,
     fontWeight: "600",
     color: colors.text,
-    marginBottom: 4,
+    marginBottom: Platform.OS === "android" ? 3 : 4,
   },
   actionSubtitle: {
-    fontSize: 13,
+    fontSize: Platform.OS === "android" ? 11 : 13,
     color: colors.textSecondary,
     fontWeight: "400",
+  },
+
+  // Add Leads Modal
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.5)",
+    justifyContent: "flex-end",
+  },
+  modalContent: {
+    backgroundColor: "#fff",
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    maxHeight: "85%",
+  },
+  modalHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    padding: spacing.lg,
+    borderBottomWidth: 1,
+    borderBottomColor: "#e0e0e0",
+  },
+  modalTitle: {
+    fontSize: 22,
+    fontWeight: "700",
+    color: colors.text,
+  },
+  modalBody: {
+    padding: spacing.lg,
+  },
+  modalDescription: {
+    fontSize: 14,
+    color: colors.textSecondary,
+    marginBottom: spacing.lg,
+    lineHeight: 20,
+  },
+  inputGroup: {
+    marginBottom: spacing.lg,
+  },
+  inputLabel: {
+    fontSize: 15,
+    fontWeight: "600",
+    color: colors.text,
+    marginBottom: spacing.sm,
+  },
+  sourceButtons: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.sm,
+  },
+  sourceButton: {
+    backgroundColor: "#f0f0f0",
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: 20,
+  },
+  sourceButtonActive: {
+    backgroundColor: colors.primary,
+  },
+  sourceButtonText: {
+    fontSize: 13,
+    fontWeight: "600",
+    color: colors.text,
+    textTransform: "capitalize",
+  },
+  sourceButtonTextActive: {
+    color: "#fff",
+  },
+  textArea: {
+    backgroundColor: "#f8f9fa",
+    padding: spacing.md,
+    borderRadius: 12,
+    fontSize: 15,
+    color: colors.text,
+    minHeight: 200,
+    borderWidth: 1,
+    borderColor: "#e0e0e0",
+  },
+  helperText: {
+    fontSize: 13,
+    color: colors.primary,
+    marginTop: spacing.sm,
+    fontWeight: "600",
+  },
+  modalFooter: {
+    padding: spacing.lg,
+    borderTopWidth: 1,
+    borderTopColor: "#e0e0e0",
+    flexDirection: "row",
+    gap: spacing.sm,
+  },
+  submitButton: {
+    flex: 1,
+    borderRadius: 12,
+    overflow: "hidden",
+  },
+  submitButtonGradient: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: spacing.md + 2,
+    paddingHorizontal: spacing.md,
+    gap: spacing.sm,
+  },
+  submitButtonText: {
+    fontSize: 18,
+    fontWeight: "700",
+    color: "#fff",
   },
 });

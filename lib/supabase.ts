@@ -23,3 +23,27 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
     timeout: 10000,
   },
 });
+
+/**
+ * Helper function to check if an error is a refresh token error
+ */
+export const isRefreshTokenError = (error: any): boolean => {
+  const errorMessage = error?.message || '';
+  return (
+    errorMessage.includes('Invalid Refresh Token') ||
+    errorMessage.includes('Refresh Token Not Found') ||
+    errorMessage.includes('refresh_token_not_found')
+  );
+};
+
+/**
+ * Helper function to handle refresh token errors by clearing the session
+ */
+export const handleRefreshTokenError = async (): Promise<void> => {
+  console.log('Invalid refresh token detected, clearing session');
+  try {
+    await supabase.auth.signOut();
+  } catch (signOutError) {
+    console.error('Error during sign out:', signOutError);
+  }
+};

@@ -11,7 +11,11 @@ import React, { useState, useEffect } from "react";
 import { NavigationContainer } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { View, Text, ActivityIndicator, StyleSheet, Alert } from "react-native";
-import { supabase } from "./lib/supabase";
+import {
+  supabase,
+  isRefreshTokenError,
+  handleRefreshTokenError,
+} from "./lib/supabase";
 import { colors, spacing } from "./lib/colors";
 
 // Screens and Navigators
@@ -44,13 +48,27 @@ export default function App() {
       try {
         const {
           data: { session },
+          error,
         } = await withTimeout(supabase.auth.getSession(), 8000);
+
+        // Handle refresh token errors
+        if (error) {
+          if (isRefreshTokenError(error)) {
+            await handleRefreshTokenError();
+            setUser(null);
+            return;
+          }
+          throw error;
+        }
 
         if (session) {
           await fetchUserData(session.user.id);
         }
-      } catch (error) {
+      } catch (error: any) {
         console.error("Error initializing auth:", error);
+        if (isRefreshTokenError(error)) {
+          await handleRefreshTokenError();
+        }
         setUser(null);
       } finally {
         setLoading(false);
@@ -62,11 +80,27 @@ export default function App() {
     // Listen for changes on auth state (logged in, signed out, etc.)
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_event, session) => {
-      if (session) {
-        await fetchUserData(session.user.id);
-      } else {
-        setUser(null);
+    } = supabase.auth.onAuthStateChange(async (event, session) => {
+      try {
+        // Handle token refresh errors
+        if (event === "TOKEN_REFRESHED" && !session) {
+          console.log("Token refresh failed, signing out");
+          await supabase.auth.signOut();
+          setUser(null);
+          return;
+        }
+
+        if (session) {
+          await fetchUserData(session.user.id);
+        } else {
+          setUser(null);
+        }
+      } catch (error: any) {
+        console.error("Error in auth state change:", error);
+        if (isRefreshTokenError(error)) {
+          await handleRefreshTokenError();
+          setUser(null);
+        }
       }
     });
 
@@ -86,7 +120,10 @@ export default function App() {
 
       if (error) {
         console.error("Error fetching user role:", error);
-        await supabase.auth.signOut();
+        // Check if it's a refresh token error
+        if (isRefreshTokenError(error)) {
+          await handleRefreshTokenError();
+        }
         setUser(null);
       } else if (userData) {
         // Check if user has hr_staff, hr_manager, or admin role
@@ -103,8 +140,12 @@ export default function App() {
           );
         }
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error("Error fetching user data:", error);
+      // Check if it's a refresh token error
+      if (isRefreshTokenError(error)) {
+        await handleRefreshTokenError();
+      }
       setUser(null);
     }
   };

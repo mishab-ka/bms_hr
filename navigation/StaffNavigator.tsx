@@ -7,6 +7,7 @@ import { colors } from "../lib/colors";
 // Screens
 import StaffDashboardScreen from "../screens/staff/StaffDashboardScreen";
 import MyLeadsScreen from "../screens/staff/MyLeadsScreen";
+import DailyTaskScreen from "../screens/staff/DailyTaskScreen";
 import PerformanceScreen from "../screens/staff/PerformanceScreen";
 import ProfileScreen from "../screens/staff/ProfileScreen";
 
@@ -80,6 +81,20 @@ export default function StaffNavigator({ user }: StaffNavigatorProps) {
         }}
       >
         {(props) => <MyLeadsScreen {...props} user={user} />}
+      </Tab.Screen>
+
+      <Tab.Screen
+        name="DailyTask"
+        options={{
+          tabBarLabel: "Daily Task",
+          tabBarIcon: ({ color, size }) => (
+            <Ionicons name="checkmark-circle" size={size} color={color} />
+          ),
+          headerTitle: "",
+          headerShown: false,
+        }}
+      >
+        {(props) => <DailyTaskScreen {...props} user={user} />}
       </Tab.Screen>
 
       <Tab.Screen

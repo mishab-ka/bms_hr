@@ -17,7 +17,7 @@ import { LinearGradient } from "expo-linear-gradient";
 import { colors, spacing } from "../lib/colors";
 import TimerDisplay from "./TimerDisplay";
 import DatePickerModal from "./DatePickerModal";
-import { staffAPI } from "../api/hrService";
+import { staffAPI, managerAPI } from "../api/hrService";
 import { formatDateForDB, formatDateTimeForDB } from "../lib/dateUtils";
 
 interface CallTrackingModalProps {
@@ -26,6 +26,7 @@ interface CallTrackingModalProps {
   userId: string;
   onClose: () => void;
   onSave: () => void;
+  isManager?: boolean; // If true, use manager API (no call tracking record)
 }
 
 export default function CallTrackingModal({
@@ -34,6 +35,7 @@ export default function CallTrackingModal({
   userId,
   onClose,
   onSave,
+  isManager = false,
 }: CallTrackingModalProps) {
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
@@ -56,9 +58,40 @@ export default function CallTrackingModal({
       setPhone(lead.phone || "");
       setStatus(lead.status || "");
       setSource(lead.source || "");
-      setNotes("");
-      setCallbackDate(null);
-      setJoiningDate(null);
+      setNotes(lead.notes || ""); // Load existing notes from lead
+
+      // Load callback_date if it exists
+      if (lead.callback_date) {
+        try {
+          const callbackDateObj = new Date(lead.callback_date);
+          if (!isNaN(callbackDateObj.getTime())) {
+            setCallbackDate(callbackDateObj);
+          } else {
+            setCallbackDate(null);
+          }
+        } catch {
+          setCallbackDate(null);
+        }
+      } else {
+        setCallbackDate(null);
+      }
+
+      // Load joining_date if it exists
+      if (lead.joining_date) {
+        try {
+          const joiningDateObj = new Date(lead.joining_date);
+          if (!isNaN(joiningDateObj.getTime())) {
+            setJoiningDate(joiningDateObj);
+          } else {
+            setJoiningDate(null);
+          }
+        } catch {
+          setJoiningDate(null);
+        }
+      } else {
+        setJoiningDate(null);
+      }
+
       setIsPaused(true);
       setIsCallActive(false);
       loadStatuses();
@@ -93,31 +126,56 @@ export default function CallTrackingModal({
       return;
     }
 
+    // Check if callback date is required for this status
+    const statusesRequiringCallback = ["callback", "cold_lead", "hot_lead", "conform"];
+    if (statusesRequiringCallback.includes(status) && !callbackDate) {
+      Alert.alert("Error", "Callback date is required for this status");
+      return;
+    }
+
     setLoading(true);
     try {
-      const duration = calculateDuration();
+      if (isManager) {
+        // Manager mode: Just update the lead directly (no call tracking record)
+        await managerAPI.updateLead(lead.id, {
+          name,
+          phone,
+          status,
+          source,
+          notes,
+          callback_date: callbackDate ? formatDateForDB(callbackDate) : null,
+          joining_date: joiningDate ? formatDateForDB(joiningDate) : null,
+        });
 
-      const callData = await staffAPI.saveCallTracking(userId, {
-        leadId: lead.id,
-        name,
-        phone,
-        status,
-        source,
-        notes,
-        callbackDate: callbackDate ? formatDateForDB(callbackDate) : null,
-        joiningDate: joiningDate ? formatDateForDB(joiningDate) : null,
-        duration,
-      });
+        Alert.alert("Success", "Lead updated successfully");
+      } else {
+        // Staff mode: Create call tracking record and update lead
+        const duration = calculateDuration();
 
-      // Track activity for productivity monitoring
-      await staffAPI
-        .trackActivity(userId, "call_made")
-        .catch((err) => console.error("Error tracking activity:", err));
+        await staffAPI.saveCallTracking(userId, {
+          leadId: lead.id,
+          name,
+          phone,
+          status,
+          source,
+          notes,
+          callbackDate: callbackDate ? formatDateForDB(callbackDate) : null,
+          joiningDate: joiningDate ? formatDateForDB(joiningDate) : null,
+          duration,
+        });
 
-      Alert.alert("Success", "Call saved successfully");
+        // Track activity for productivity monitoring
+        await staffAPI
+          .trackActivity(userId, "call_made")
+          .catch((err) => console.error("Error tracking activity:", err));
+
+        Alert.alert("Success", "Call saved successfully");
+      }
+
       onSave();
     } catch (error: any) {
-      Alert.alert("Error", error.message);
+      console.error("Error saving:", error);
+      Alert.alert("Error", error.message || "Failed to save changes");
     } finally {
       setLoading(false);
     }
@@ -304,6 +362,9 @@ export default function CallTrackingModal({
             <View style={styles.inputGroup}>
               <Text style={styles.label}>
                 <Ionicons name="calendar-outline" size={16} /> Callback Date
+                {["callback", "cold_lead", "hot_lead", "conform"].includes(status) && (
+                  <Text style={styles.required}> *</Text>
+                )}
               </Text>
               <TouchableOpacity
                 style={styles.dateButton}
@@ -647,6 +708,10 @@ const styles = StyleSheet.create({
   saveButtonText: {
     color: "#fff",
     fontSize: 18,
+    fontWeight: "700",
+  },
+  required: {
+    color: colors.danger,
     fontWeight: "700",
   },
 });

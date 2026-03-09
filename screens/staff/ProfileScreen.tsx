@@ -7,6 +7,7 @@ import {
   TouchableOpacity,
   Alert,
   StatusBar,
+  ActivityIndicator,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { LinearGradient } from "expo-linear-gradient";
@@ -25,6 +26,7 @@ export default function ProfileScreen({
 }: ProfileScreenProps) {
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   useEffect(() => {
     loadStats();
@@ -41,7 +43,9 @@ export default function ProfileScreen({
     }
   };
 
-  const handleLogout = async () => {
+  const handleLogout = () => {
+    if (loggingOut) return; // Prevent multiple logout attempts
+
     Alert.alert("Logout", "Are you sure you want to logout?", [
       {
         text: "Cancel",
@@ -50,12 +54,52 @@ export default function ProfileScreen({
       {
         text: "Logout",
         style: "destructive",
-        onPress: async () => {
-          await authAPI.logout();
-          // Navigation will be handled by App.tsx auth state change
+        onPress: () => {
+          performLogout();
         },
       },
     ]);
+  };
+
+  const performLogout = async () => {
+    try {
+      setLoggingOut(true);
+
+      // Force logout - clear session and navigate
+      const result = await authAPI.logout();
+
+      if (!result.success) {
+        throw new Error("Logout failed");
+      }
+
+      // Always reset logging state first
+      setLoggingOut(false);
+
+      // Navigation will be handled by App.tsx auth state change
+      // On Android, give a bit more time for auth state to update
+      await new Promise((resolve) => setTimeout(resolve, 500));
+
+      // Force navigation if still on this screen (fallback for Android)
+      // This ensures logout works even if auth state change doesn't fire
+      if (navigation) {
+        try {
+          navigation.reset({
+            index: 0,
+            routes: [{ name: "SignIn" }],
+          });
+        } catch (navError) {
+          console.log("Navigation reset handled by auth state change");
+        }
+      }
+    } catch (error: any) {
+      console.error("Logout error:", error);
+      setLoggingOut(false); // Always reset on error
+      Alert.alert(
+        "Logout Failed",
+        error.message || "Unable to logout. Please try again.",
+        [{ text: "OK" }]
+      );
+    }
   };
 
   const getInitials = (name: string) => {
@@ -279,18 +323,30 @@ export default function ProfileScreen({
 
         {/* Logout Button */}
         <TouchableOpacity
-          style={styles.logoutButton}
+          style={[
+            styles.logoutButton,
+            loggingOut && styles.logoutButtonDisabled,
+          ]}
           onPress={handleLogout}
           activeOpacity={0.8}
+          disabled={loggingOut}
         >
           <LinearGradient
-            colors={["#f093fb", "#f5576c"]}
+            colors={
+              loggingOut ? ["#9CA3AF", "#6B7280"] : ["#f093fb", "#f5576c"]
+            }
             start={{ x: 0, y: 0 }}
             end={{ x: 1, y: 0 }}
             style={styles.logoutButtonGradient}
           >
-            <Ionicons name="log-out-outline" size={24} color="#fff" />
-            <Text style={styles.logoutButtonText}>Logout</Text>
+            {loggingOut ? (
+              <ActivityIndicator color="#fff" size="small" />
+            ) : (
+              <>
+                <Ionicons name="log-out-outline" size={24} color="#fff" />
+                <Text style={styles.logoutButtonText}>Logout</Text>
+              </>
+            )}
           </LinearGradient>
         </TouchableOpacity>
 
@@ -524,6 +580,9 @@ const styles = StyleSheet.create({
     marginTop: spacing.xl,
     borderRadius: 16,
     overflow: "hidden",
+  },
+  logoutButtonDisabled: {
+    opacity: 0.7,
   },
   logoutButtonGradient: {
     flexDirection: "row",

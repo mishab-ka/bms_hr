@@ -54,6 +54,12 @@ export default function StaffManagementScreen({
   const [selectedStaff, setSelectedStaff] = useState<string[]>([]);
   const [showLeadsFilterModal, setShowLeadsFilterModal] = useState(false);
 
+  // Leads pagination state
+  const [leadsPage, setLeadsPage] = useState(1);
+  const [leadsHasMore, setLeadsHasMore] = useState(true);
+  const [leadsLoadingMore, setLeadsLoadingMore] = useState(false);
+  const [totalLeads, setTotalLeads] = useState(0);
+
   // Modal state
   const [showAddLeadsModal, setShowAddLeadsModal] = useState(false);
   const [showEditLeadModal, setShowEditLeadModal] = useState(false);
@@ -73,9 +79,32 @@ export default function StaffManagementScreen({
     filterStaff();
   }, [staffSearch, staffFilter, staff]);
 
+  // Debounced search effect - reload from server when search changes
   useEffect(() => {
-    filterLeads();
-  }, [leadsSearch, leads, selectedStatus, selectedStaff]);
+    if (activeTab === "leads") {
+      const searchTimeout = setTimeout(() => {
+        // Reset pagination and reload when search changes
+        setLeadsPage(1);
+        setLeadsHasMore(true);
+        setLeads([]);
+        setFilteredLeads([]);
+        loadLeads(true);
+      }, leadsSearch ? 500 : 0); // 500ms debounce for search, immediate for clear
+
+      return () => clearTimeout(searchTimeout);
+    }
+  }, [leadsSearch, activeTab]);
+
+  // Reload when filters change
+  useEffect(() => {
+    if (activeTab === "leads") {
+      setLeadsPage(1);
+      setLeadsHasMore(true);
+      setLeads([]);
+      setFilteredLeads([]);
+      loadLeads(true);
+    }
+  }, [selectedStatus, selectedStaff, activeTab]);
 
   const loadData = async () => {
     if (activeTab === "staff") {
@@ -92,8 +121,7 @@ export default function StaffManagementScreen({
 
       // Enrich with today's stats
       const today = new Date().toISOString().split("T")[0];
-      const statsData = await managerAPI.getTeamDailyStats(today);
-      console.log(today);
+      const statsData = await managerAPI.getTeamDailyStatsForDate(today);
 
       const enrichedStaff = data.map((s: any) => {
         const stats = statsData.find(
@@ -116,16 +144,54 @@ export default function StaffManagementScreen({
     }
   };
 
-  const loadLeads = async () => {
+  const loadLeads = async (reset: boolean = false) => {
     try {
-      // Fetch leads and staff users separately
-      const [leadsData, staffData] = await Promise.all([
-        managerAPI.getAllLeads({}),
+      const currentPage = reset ? 1 : leadsPage;
+      const filters: any = {};
+
+      // Apply server-side search
+      if (leadsSearch && leadsSearch.trim()) {
+        filters.search = leadsSearch.trim();
+      }
+
+      // Apply server-side status filter (supports array)
+      if (selectedStatus.length > 0) {
+        filters.status = selectedStatus.length === 1 ? selectedStatus[0] : selectedStatus;
+      }
+
+      // Apply server-side staff filter (supports array)
+      if (selectedStaff.length > 0) {
+        filters.staffId = selectedStaff.length === 1 ? selectedStaff[0] : selectedStaff;
+      }
+
+      const [result, staffData] = await Promise.all([
+        managerAPI.getAllLeads(filters, currentPage, 20),
         managerAPI.getAllStaff(),
       ]);
 
-      setLeads(leadsData);
-      setFilteredLeads(leadsData);
+      // Deduplicate by ID to prevent duplicate keys
+      const deduplicateLeads = (existing: any[], newItems: any[]) => {
+        const existingIds = new Set(existing.map((item) => item.id));
+        const uniqueNewItems = newItems.filter((item) => !existingIds.has(item.id));
+        return [...existing, ...uniqueNewItems];
+      };
+
+      if (reset) {
+        setLeads(result.data);
+        setLeadsPage(2);
+        setLeadsHasMore(result.hasMore);
+        setTotalLeads(result.total);
+        setFilteredLeads(result.data);
+      } else {
+        setLeads((prev) => {
+          const merged = deduplicateLeads(prev, result.data);
+          setFilteredLeads(merged);
+          return merged;
+        });
+        setLeadsPage((prev) => prev + 1);
+        setLeadsHasMore(result.hasMore);
+      }
+
       setStaffUsers(staffData);
     } catch (error: any) {
       console.error("Error loading leads:", error);
@@ -133,6 +199,14 @@ export default function StaffManagementScreen({
     } finally {
       setLoading(false);
       setRefreshing(false);
+      setLeadsLoadingMore(false);
+    }
+  };
+
+  const loadMoreLeads = () => {
+    if (!leadsLoadingMore && leadsHasMore) {
+      setLeadsLoadingMore(true);
+      loadLeads(false);
     }
   };
 
@@ -158,34 +232,7 @@ export default function StaffManagementScreen({
     setFilteredStaff(filtered);
   };
 
-  const filterLeads = () => {
-    let filtered = leads;
-
-    // Search filter
-    if (leadsSearch) {
-      filtered = filtered.filter(
-        (lead) =>
-          lead.name?.toLowerCase().includes(leadsSearch.toLowerCase()) ||
-          lead.phone?.includes(leadsSearch)
-      );
-    }
-
-    // Status filter
-    if (selectedStatus.length > 0) {
-      filtered = filtered.filter((lead) =>
-        selectedStatus.includes(lead.status)
-      );
-    }
-
-    // Staff filter
-    if (selectedStaff.length > 0) {
-      filtered = filtered.filter((lead) =>
-        selectedStaff.includes(lead.assigned_staff_user_id)
-      );
-    }
-
-    setFilteredLeads(filtered);
-  };
+  // Client-side filtering is no longer needed - all filtering is server-side
 
   const toggleStatusFilter = (status: string) => {
     if (selectedStatus.includes(status)) {
@@ -210,7 +257,7 @@ export default function StaffManagementScreen({
 
   const applyLeadsFilters = () => {
     setShowLeadsFilterModal(false);
-    filterLeads();
+    // Filters are applied automatically via useEffect
   };
 
   const getActiveFiltersCount = () => {
@@ -320,7 +367,9 @@ export default function StaffManagementScreen({
       setBulkNumbers("");
       setLeadSource("manual");
       setShowAddLeadsModal(false);
-      loadLeads();
+      setLeadsPage(1);
+      setLeadsHasMore(true);
+      loadLeads(true);
     } catch (error: any) {
       console.error("Error adding leads:", error);
       Alert.alert("Error", error.message || "Failed to add leads");
@@ -331,7 +380,13 @@ export default function StaffManagementScreen({
 
   const onRefresh = () => {
     setRefreshing(true);
-    loadData();
+    if (activeTab === "leads") {
+      setLeadsPage(1);
+      setLeadsHasMore(true);
+      loadLeads(true);
+    } else {
+      loadData();
+    }
   };
 
   const getInitials = (name: string) => {
@@ -438,7 +493,9 @@ export default function StaffManagementScreen({
           try {
             await managerAPI.deleteLead(leadId);
             Alert.alert("Success", "Lead deleted successfully");
-            loadLeads();
+            setLeadsPage(1);
+            setLeadsHasMore(true);
+            loadLeads(true);
           } catch (error: any) {
             console.error("Error deleting lead:", error);
             Alert.alert("Error", "Failed to delete lead");
@@ -575,7 +632,9 @@ export default function StaffManagementScreen({
             style={[styles.tab, activeTab === "leads" && styles.activeTab]}
             onPress={() => {
               setActiveTab("leads");
-              loadLeads();
+              setLeadsPage(1);
+              setLeadsHasMore(true);
+              loadLeads(true);
             }}
           >
             <Ionicons
@@ -591,7 +650,7 @@ export default function StaffManagementScreen({
                 activeTab === "leads" && styles.activeTabText,
               ]}
             >
-              All Leads ({leads.length})
+              All               Leads ({totalLeads || filteredLeads.length})
             </Text>
           </TouchableOpacity>
         </View>
@@ -818,7 +877,7 @@ export default function StaffManagementScreen({
             {/* Leads List */}
             <FlatList
               data={filteredLeads}
-              keyExtractor={(item) => item.id}
+              keyExtractor={(item, index) => item?.id || `lead-${index}`}
               renderItem={renderLeadCard}
               contentContainerStyle={styles.list}
               ListHeaderComponent={
@@ -841,6 +900,21 @@ export default function StaffManagementScreen({
               }
               refreshControl={
                 <RefreshControl refreshing={refreshing} onRefresh={onRefresh} />
+              }
+              onEndReached={loadMoreLeads}
+              onEndReachedThreshold={0.5}
+              ListFooterComponent={
+                leadsLoadingMore ? (
+                  <View style={styles.loadMoreContainer}>
+                    <Text style={styles.loadMoreText}>Loading more leads...</Text>
+                  </View>
+                ) : leadsHasMore ? (
+                  <View style={styles.loadMoreContainer}>
+                    <Text style={styles.loadMoreText}>
+                      Scroll down to load more
+                    </Text>
+                  </View>
+                ) : null
               }
               ListEmptyComponent={
                 <View style={styles.emptyContainer}>
@@ -1239,6 +1313,7 @@ export default function StaffManagementScreen({
             visible={showEditLeadModal}
             lead={selectedLead}
             userId={user.id}
+            isManager={true}
             onClose={() => {
               setShowEditLeadModal(false);
               setSelectedLead(null);
@@ -1246,7 +1321,9 @@ export default function StaffManagementScreen({
             onSave={() => {
               setShowEditLeadModal(false);
               setSelectedLead(null);
-              loadLeads();
+              setLeadsPage(1);
+              setLeadsHasMore(true);
+              loadLeads(true);
             }}
           />
         )}
@@ -1702,6 +1779,16 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
     marginTop: spacing.lg,
     marginBottom: spacing.md,
+  },
+  loadMoreContainer: {
+    paddingVertical: spacing.lg,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  loadMoreText: {
+    fontSize: 14,
+    color: colors.textSecondary,
+    fontWeight: "500",
   },
   addButton: {
     backgroundColor: colors.primary,

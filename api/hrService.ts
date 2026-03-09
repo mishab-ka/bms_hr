@@ -2,22 +2,12 @@
  * Complete HR Service API
  * Based on MOBILE_APP_API_REFERENCE.md
  */
-import { supabase } from "../lib/supabase";
 import {
-  getTodayDateString,
-  getTodayStartIST,
-  getTodayEndIST,
-  formatDateTimeForDB,
-  formatDateForDB,
-  getDateRange,
-  getStartOfDayIST,
-  getEndOfDayIST,
-  getTodayIST,
-  formatDateForDisplay,
-  formatDateTimeForDisplay,
-  formatDurationHHMMSS,
-  isToday,
-} from "../lib/dateUtils";
+  supabase,
+  isRefreshTokenError,
+  handleRefreshTokenError,
+} from "../lib/supabase";
+import { getTodayDateString as getTodayDateStringIST } from "../lib/dateUtils";
 
 // =====================================================
 // AUTHENTICATION APIs
@@ -61,11 +51,64 @@ export const authAPI = {
    */
   logout: async () => {
     try {
+      // Force sign out - don't check session first, just try to sign out
+      // This is more reliable on Android
       const { error } = await supabase.auth.signOut();
-      if (error) throw error;
+
+      // Even if there's an error, try to clear the session
+      // On Android, sometimes the session is already cleared but signOut throws an error
+      if (error) {
+        const errorMessage = error.message || "";
+
+        // If it's a session missing error, we're already logged out - that's success
+        if (
+          errorMessage.includes("session missing") ||
+          errorMessage.includes("Auth session missing") ||
+          errorMessage.includes("No active session")
+        ) {
+          console.log("Session already cleared - logout successful");
+          return { success: true };
+        }
+
+        // For other errors, log but still try to proceed
+        console.warn(
+          "Sign out error (will still attempt logout):",
+          error.message
+        );
+      }
+
+      // Double-check: verify session is cleared
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+
+      if (session) {
+        // Session still exists, try one more time
+        console.log("Session still exists, attempting second sign out");
+        await supabase.auth.signOut();
+      }
+
+      // Always return success - auth state listener will handle navigation
+      // Even if there were errors, we want to allow logout
       return { success: true };
     } catch (error: any) {
-      return { success: false, error: error.message };
+      // Handle any errors gracefully
+      const errorMessage = error?.message || "";
+
+      if (
+        errorMessage.includes("session missing") ||
+        errorMessage.includes("Auth session missing") ||
+        errorMessage.includes("No active session")
+      ) {
+        // Already logged out - this is actually success
+        console.log("Session already cleared - logout successful");
+        return { success: true };
+      }
+
+      // For other errors, log but still return success
+      // The user wants to logout, so we should allow it
+      console.error("Logout error (but allowing logout):", error);
+      return { success: true };
     }
   },
 
@@ -73,11 +116,29 @@ export const authAPI = {
    * Get current session
    */
   getSession: async () => {
-    const {
-      data: { session },
-      error,
-    } = await supabase.auth.getSession();
-    return session;
+    try {
+      const {
+        data: { session },
+        error,
+      } = await supabase.auth.getSession();
+
+      // Handle refresh token errors
+      if (error) {
+        if (isRefreshTokenError(error)) {
+          await handleRefreshTokenError();
+          return null;
+        }
+        throw error;
+      }
+
+      return session;
+    } catch (error: any) {
+      if (isRefreshTokenError(error)) {
+        await handleRefreshTokenError();
+        return null;
+      }
+      throw error;
+    }
   },
 
   /**
@@ -95,12 +156,17 @@ export const authAPI = {
 
 export const staffAPI = {
   /**
-   * Get my assigned leads with filters
+   * Get my assigned leads with filters and pagination
    */
-  getMyLeads: async (userId: string, filters: any = {}) => {
+  getMyLeads: async (
+    userId: string,
+    filters: any = {},
+    page: number = 1,
+    limit: number = 20
+  ) => {
     let query = supabase
       .from("hr_leads")
-      .select("*")
+      .select("*", { count: "exact" })
       .eq("assigned_staff_user_id", userId)
       .order("created_at", { ascending: false });
 
@@ -114,16 +180,27 @@ export const staffAPI = {
       );
     }
 
-    const { data, error } = await query;
+    // Apply pagination
+    const from = (page - 1) * limit;
+    const to = from + limit - 1;
+    query = query.range(from, to);
+
+    const { data, error, count } = await query;
     if (error) throw error;
-    return data;
+    return {
+      data: data || [],
+      total: count || 0,
+      page,
+      limit,
+      hasMore: count ? from + (data?.length || 0) < count : false,
+    };
   },
 
   /**
    * Get today's stats
    */
   getTodayStats: async (userId: string) => {
-    const today = getTodayDateString();
+    const today = new Date().toISOString().split("T")[0];
 
     const { data, error } = await supabase
       .from("hr_staff_daily_stats")
@@ -150,12 +227,29 @@ export const staffAPI = {
    * Clock in
    */
   clockIn: async (userId: string) => {
-    const { data, error} = await supabase
+    // Check if user is already clocked in - get the most recent one if multiple exist
+    const today = new Date().toISOString().split("T")[0];
+    const { data: existingAttendances } = await supabase
+      .from("hr_staff_attendance")
+      .select("*")
+      .eq("staff_user_id", userId)
+      .gte("clock_in_time", `${today}T00:00:00`)
+      .eq("is_active", true)
+      .order("clock_in_time", { ascending: false })
+      .limit(1);
+
+    if (existingAttendances && existingAttendances.length > 0) {
+      // User is already clocked in, return the most recent record
+      return existingAttendances[0];
+    }
+
+    // Create new clock in record
+    const { data, error } = await supabase
       .from("hr_staff_attendance")
       .insert([
         {
           staff_user_id: userId,
-          clock_in_time: formatDateTimeForDB(),
+          clock_in_time: new Date().toISOString(),
           is_active: true,
         },
       ])
@@ -170,28 +264,55 @@ export const staffAPI = {
    * Clock out
    */
   clockOut: async (userId: string) => {
-    // Get active attendance
-    const { data: attendance } = await supabase
+    // Get active attendance - get the most recent one if multiple exist
+    const { data: attendances, error: fetchError } = await supabase
       .from("hr_staff_attendance")
       .select("*")
       .eq("staff_user_id", userId)
       .eq("is_active", true)
-      .single();
+      .order("clock_in_time", { ascending: false })
+      .limit(1);
 
-    if (!attendance) throw new Error("No active clock-in found");
+    if (fetchError) throw fetchError;
+    if (!attendances || attendances.length === 0) {
+      throw new Error("No active clock-in found");
+    }
 
-    // Calculate duration
+    const attendance = attendances[0];
+
+    // If there are multiple active records, close all of them (data cleanup)
+    if (attendances.length > 1) {
+      console.warn(
+        `Multiple active attendance records found for user ${userId}. Closing all.`
+      );
+      const clockOutTime = new Date();
+      const attendanceIds = attendances.map((a) => a.id);
+
+      // Close all active records except the most recent one (we'll handle that below)
+      const otherIds = attendanceIds.slice(1);
+      if (otherIds.length > 0) {
+        await supabase
+          .from("hr_staff_attendance")
+          .update({
+            clock_out_time: clockOutTime.toISOString(),
+            is_active: false,
+          })
+          .in("id", otherIds);
+      }
+    }
+
+    // Calculate duration for the most recent record
     const clockOutTime = new Date();
     const clockInTime = new Date(attendance.clock_in_time);
     const durationSeconds = Math.floor(
       (clockOutTime.getTime() - clockInTime.getTime()) / 1000
     );
 
-    // Update record
+    // Update the most recent record
     const { data, error } = await supabase
       .from("hr_staff_attendance")
       .update({
-        clock_out_time: formatDateTimeForDB(clockOutTime),
+        clock_out_time: clockOutTime.toISOString(),
         total_work_duration_seconds: durationSeconds,
         is_active: false,
       })
@@ -207,17 +328,21 @@ export const staffAPI = {
    * Check clock in status
    */
   checkClockInStatus: async (userId: string) => {
-    const todayStart = getTodayStartIST();
+    const today = new Date().toISOString().split("T")[0];
 
-    const { data, error } = await supabase
+    // Get the most recent active attendance if multiple exist
+    const { data: attendances, error } = await supabase
       .from("hr_staff_attendance")
       .select("*")
       .eq("staff_user_id", userId)
-      .gte("clock_in_time", todayStart)
+      .gte("clock_in_time", `${today}T00:00:00`)
       .eq("is_active", true)
-      .maybeSingle();
+      .order("clock_in_time", { ascending: false })
+      .limit(1);
 
     if (error) throw error;
+
+    const data = attendances && attendances.length > 0 ? attendances[0] : null;
 
     return {
       isClockedIn: !!data,
@@ -230,15 +355,25 @@ export const staffAPI = {
    * Update app state (active/background) for tracking
    */
   updateAppState: async (userId: string, state: "active" | "background") => {
-    // Get active attendance
-    const { data: attendance } = await supabase
+    // Get the most recent active attendance if multiple exist
+    const { data: attendances, error: fetchError } = await supabase
       .from("hr_staff_attendance")
       .select("*")
       .eq("staff_user_id", userId)
       .eq("is_active", true)
-      .single();
+      .order("clock_in_time", { ascending: false })
+      .limit(1);
 
-    if (!attendance) return;
+    if (fetchError) {
+      console.error(
+        "Error fetching attendance for app state update:",
+        fetchError
+      );
+      return;
+    }
+    if (!attendances || attendances.length === 0) return;
+
+    const attendance = attendances[0];
 
     // Log state change in activity tracking
     const { error } = await supabase.from("hr_staff_activity_log").insert([
@@ -246,7 +381,7 @@ export const staffAPI = {
         staff_user_id: userId,
         attendance_id: attendance.id,
         activity_type: state === "active" ? "app_resumed" : "app_backgrounded",
-        activity_timestamp: formatDateTimeForDB(),
+        activity_timestamp: new Date().toISOString(),
       },
     ]);
 
@@ -259,15 +394,25 @@ export const staffAPI = {
    * Track user activity
    */
   trackActivity: async (userId: string, activityType: string) => {
-    // Get active attendance
-    const { data: attendance } = await supabase
+    // Get the most recent active attendance if multiple exist
+    const { data: attendances, error: fetchError } = await supabase
       .from("hr_staff_attendance")
       .select("*")
       .eq("staff_user_id", userId)
       .eq("is_active", true)
-      .single();
+      .order("clock_in_time", { ascending: false })
+      .limit(1);
 
-    if (!attendance) return;
+    if (fetchError) {
+      console.error(
+        "Error fetching attendance for activity tracking:",
+        fetchError
+      );
+      return;
+    }
+    if (!attendances || attendances.length === 0) return;
+
+    const attendance = attendances[0];
 
     // Log activity
     const { error } = await supabase.from("hr_staff_activity_log").insert([
@@ -275,7 +420,7 @@ export const staffAPI = {
         staff_user_id: userId,
         attendance_id: attendance.id,
         activity_type: activityType,
-        activity_timestamp: formatDateTimeForDB(),
+        activity_timestamp: new Date().toISOString(),
       },
     ]);
 
@@ -296,7 +441,7 @@ export const staffAPI = {
       .from("hr_staff_attendance")
       .update({
         active_work_seconds: activeSeconds,
-        last_activity_time: formatDateTimeForDB(),
+        last_activity_time: new Date().toISOString(),
       })
       .eq("id", attendanceId)
       .eq("staff_user_id", userId);
@@ -371,12 +516,36 @@ export const staffAPI = {
    * Save call tracking
    */
   saveCallTracking: async (userId: string, callData: any) => {
-    // 1. Insert call tracking
+    // 1. Validate lead_id exists if provided
+    let validLeadId: string | null = null;
+    if (callData.leadId) {
+      const { data: leadExists, error: leadCheckError } = await supabase
+        .from("hr_leads")
+        .select("id")
+        .eq("id", callData.leadId)
+        .maybeSingle();
+
+      if (leadCheckError) {
+        console.error("Error checking lead existence:", leadCheckError);
+        // If check fails, set to null to avoid foreign key violation
+        validLeadId = null;
+      } else if (leadExists) {
+        validLeadId = callData.leadId;
+      } else {
+        // Lead doesn't exist, set to null
+        console.warn(
+          `Lead with id ${callData.leadId} does not exist. Saving call without lead_id.`
+        );
+        validLeadId = null;
+      }
+    }
+
+    // 2. Insert call tracking with validated lead_id
     const { data: callRecord, error: callError } = await supabase
       .from("hr_call_tracking")
       .insert([
         {
-          lead_id: callData.leadId,
+          lead_id: validLeadId,
           staff_user_id: userId,
           name: callData.name,
           phone: callData.phone,
@@ -395,7 +564,7 @@ export const staffAPI = {
 
     if (callError) throw callError;
 
-    // 2. Update daily stats manually (in case trigger doesn't work)
+    // 3. Update daily stats manually (in case trigger doesn't work)
     try {
       await staffAPI.updateDailyStats(userId);
     } catch (error) {
@@ -403,43 +572,65 @@ export const staffAPI = {
       // Don't throw - let the call save succeed even if stats update fails
     }
 
-    // 3. Update lead if needed (including name, phone, status, dates)
-    const updateData: any = {};
-    if (callData.name) updateData.name = callData.name;
-    if (callData.phone) updateData.phone = callData.phone;
-    if (callData.status) updateData.status = callData.status;
-    if (callData.joiningDate) updateData.joining_date = callData.joiningDate;
-    if (callData.callbackDate) updateData.callback_date = callData.callbackDate;
-    if (callData.source) updateData.source = callData.source;
+    // 4. Update lead with all fields (only if lead exists)
+    if (validLeadId) {
+      const updateData: any = {};
+      if (callData.name) updateData.name = callData.name;
+      if (callData.phone) updateData.phone = callData.phone;
+      if (callData.status) updateData.status = callData.status;
+      // Allow source to be set to empty string or null
+      if (callData.source !== undefined) updateData.source = callData.source;
+      // Allow joiningDate to be set to null (when cleared)
+      if (callData.joiningDate !== undefined)
+        updateData.joining_date = callData.joiningDate;
+      // Allow callbackDate to be set to null (when cleared)
+      if (callData.callbackDate !== undefined)
+        updateData.callback_date = callData.callbackDate;
+      // Allow notes to be empty
+      if (callData.notes !== undefined) updateData.notes = callData.notes;
+      updateData.updated_at = new Date().toISOString();
 
-    if (Object.keys(updateData).length > 0) {
-      const { error: updateError } = await supabase
-        .from("hr_leads")
-        .update(updateData)
-        .eq("id", callData.leadId);
+      if (Object.keys(updateData).length > 0) {
+        const { error: updateError } = await supabase
+          .from("hr_leads")
+          .update(updateData)
+          .eq("id", validLeadId);
 
-      if (updateError) {
-        console.error("Error updating lead:", updateError);
+        if (updateError) {
+          console.error("Error updating lead:", updateError);
+          // Throw error so user knows the update failed
+          throw new Error(`Failed to update lead: ${updateError.message}`);
+        }
+      }
+
+      // 5. Log activity (only if lead exists)
+      try {
+        await supabase.from("hr_lead_activities").insert([
+          {
+            lead_id: validLeadId,
+            staff_user_id: userId,
+            activity_type: "call_completed",
+            description: `Call completed - Status: ${callData.status}`,
+            metadata: { duration: callData.duration },
+          },
+        ]);
+      } catch (activityError) {
+        console.error("Error logging activity:", activityError);
+        // Don't throw - call tracking was saved successfully
       }
     }
 
-    // 3. Log activity
-    await supabase.from("hr_lead_activities").insert([
-      {
-        lead_id: callData.leadId,
-        staff_user_id: userId,
-        activity_type: "call_completed",
-        description: `Call completed - Status: ${callData.status}`,
-        metadata: { duration: callData.duration },
-      },
-    ]);
-
-    // 4. Trigger daily stats aggregation
+    // 6. Trigger daily stats aggregation
     const today = new Date().toISOString().split("T")[0];
-    await supabase.rpc("aggregate_daily_stats", {
-      p_staff_user_id: userId,
-      p_date: today,
-    });
+    try {
+      await supabase.rpc("aggregate_daily_stats", {
+        p_staff_user_id: userId,
+        p_date: today,
+      });
+    } catch (statsError) {
+      console.error("Error aggregating daily stats:", statsError);
+      // Don't throw - call tracking was saved successfully
+    }
 
     return callRecord;
   },
@@ -734,6 +925,623 @@ export const staffAPI = {
     if (error) throw error;
     return data;
   },
+
+  /**
+   * Get working hours for a date range (daily view)
+   * Returns working hours data for the specified date range
+   */
+  getWorkingHoursRange: async (
+    userId: string,
+    startDate: string,
+    endDate: string
+  ) => {
+    try {
+      // Try using RPC function first (if database function exists)
+      const { data: rpcData, error: rpcError } = await supabase.rpc(
+        "get_working_hours_range",
+        {
+          p_staff_user_id: userId,
+          p_start_date: startDate,
+          p_end_date: endDate,
+        }
+      );
+
+      if (!rpcError && rpcData) {
+        return rpcData;
+      }
+
+      // Fallback: Query directly from attendance table
+      const { data: attendanceData, error: attendanceError } = await supabase
+        .from("hr_staff_attendance")
+        .select("*")
+        .eq("staff_user_id", userId)
+        .gte("clock_in_time", `${startDate}T00:00:00`)
+        .lte("clock_in_time", `${endDate}T23:59:59`)
+        .order("clock_in_time", { ascending: false });
+
+      if (attendanceError) throw attendanceError;
+
+      // Group by date and calculate hours
+      const grouped: { [key: string]: any } = {};
+
+      attendanceData?.forEach((record) => {
+        const date = new Date(record.clock_in_time).toISOString().split("T")[0];
+
+        if (!grouped[date]) {
+          grouped[date] = {
+            date,
+            active_work_hours: 0,
+            clock_in_time: null,
+            clock_out_time: null,
+            total_sessions: 0,
+          };
+        }
+
+        const hours = (record.active_work_seconds || 0) / 3600.0;
+        grouped[date].active_work_hours += hours;
+
+        if (
+          !grouped[date].clock_in_time ||
+          record.clock_in_time < grouped[date].clock_in_time
+        ) {
+          grouped[date].clock_in_time = record.clock_in_time;
+        }
+
+        if (
+          record.clock_out_time &&
+          (!grouped[date].clock_out_time ||
+            record.clock_out_time > grouped[date].clock_out_time)
+        ) {
+          grouped[date].clock_out_time = record.clock_out_time;
+        }
+
+        grouped[date].total_sessions += 1;
+      });
+
+      // Convert to array and round hours
+      return Object.values(grouped).map((item: any) => ({
+        ...item,
+        active_work_hours: Math.round(item.active_work_hours * 100) / 100,
+      }));
+    } catch (error) {
+      console.error("Error fetching working hours range:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Get weekly working hours
+   * Returns working hours data for the last 12 weeks
+   */
+  getWeeklyWorkingHours: async (userId: string, weekStart: Date) => {
+    try {
+      const weeks: any[] = [];
+      const startDate = new Date(weekStart);
+
+      // Get last 12 weeks
+      for (let i = 0; i < 12; i++) {
+        const weekStartDate = new Date(startDate);
+        weekStartDate.setDate(weekStartDate.getDate() - i * 7);
+        const weekEndDate = new Date(weekStartDate);
+        weekEndDate.setDate(weekEndDate.getDate() + 6);
+
+        const weekStartStr = weekStartDate.toISOString().split("T")[0];
+        const weekEndStr = weekEndDate.toISOString().split("T")[0];
+
+        // Query daily stats for this week
+        const { data: dailyStats, error } = await supabase
+          .from("hr_staff_daily_stats")
+          .select("date, active_work_hours")
+          .eq("staff_user_id", userId)
+          .gte("date", weekStartStr)
+          .lte("date", weekEndStr);
+
+        if (error) throw error;
+
+        const totalHours =
+          dailyStats?.reduce(
+            (sum, record) => sum + (record.active_work_hours || 0),
+            0
+          ) || 0;
+        const daysWorked =
+          dailyStats?.filter((record) => (record.active_work_hours || 0) > 0)
+            .length || 0;
+
+        weeks.push({
+          week_start: weekStartStr,
+          total_hours: Math.round(totalHours * 100) / 100,
+          days_worked: daysWorked,
+          avg_hours_per_day:
+            daysWorked > 0
+              ? Math.round((totalHours / daysWorked) * 100) / 100
+              : 0,
+        });
+      }
+
+      return weeks;
+    } catch (error) {
+      console.error("Error fetching weekly working hours:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Get monthly working hours
+   * Returns working hours data for the last 12 months
+   */
+  getMonthlyWorkingHours: async (userId: string) => {
+    try {
+      const months: any[] = [];
+      const today = new Date();
+
+      // Get last 12 months
+      for (let i = 0; i < 12; i++) {
+        const date = new Date(today.getFullYear(), today.getMonth() - i, 1);
+        const year = date.getFullYear();
+        const month = date.getMonth() + 1;
+        const monthStart = new Date(year, month - 1, 1);
+        const monthEnd = new Date(year, month, 0);
+
+        const monthStartStr = monthStart.toISOString().split("T")[0];
+        const monthEndStr = monthEnd.toISOString().split("T")[0];
+
+        // Query daily stats for this month
+        const { data: dailyStats, error } = await supabase
+          .from("hr_staff_daily_stats")
+          .select("date, active_work_hours")
+          .eq("staff_user_id", userId)
+          .gte("date", monthStartStr)
+          .lte("date", monthEndStr);
+
+        if (error) throw error;
+
+        const totalHours =
+          dailyStats?.reduce(
+            (sum, record) => sum + (record.active_work_hours || 0),
+            0
+          ) || 0;
+        const daysWorked =
+          dailyStats?.filter((record) => (record.active_work_hours || 0) > 0)
+            .length || 0;
+
+        months.push({
+          month: date.toLocaleString("default", { month: "long" }),
+          year: year,
+          total_hours: Math.round(totalHours * 100) / 100,
+          days_worked: daysWorked,
+          avg_hours_per_day:
+            daysWorked > 0
+              ? Math.round((totalHours / daysWorked) * 100) / 100
+              : 0,
+        });
+      }
+
+      return months;
+    } catch (error) {
+      console.error("Error fetching monthly working hours:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Get daily task leads (leads less than 1 week old - created in the last 7 days)
+   */
+  getDailyTaskLeads: async (userId: string) => {
+    try {
+      // Calculate 7 days ago in IST (to exclude leads older than 1 week)
+      const nowTime = new Date();
+      const IST_OFFSET = 5.5 * 60 * 60 * 1000;
+      const todayIST = new Date(nowTime.getTime() + IST_OFFSET);
+      const sevenDaysAgoIST = new Date(todayIST);
+      sevenDaysAgoIST.setUTCDate(sevenDaysAgoIST.getUTCDate() - 7);
+      const sevenDaysAgo = sevenDaysAgoIST.toISOString().split("T")[0];
+
+      // Get new leads that are less than 1 week old (created in the last 7 days)
+      // created_at >= 7 days ago (to include all leads from the last 7 days, excluding older)
+      const { data: newLeads, error: newLeadsError } = await supabase
+        .from("hr_leads")
+        .select("*")
+        .eq("assigned_staff_user_id", userId)
+        .eq("status", "new")
+        .gte("created_at", `${sevenDaysAgo}T00:00:00`)
+        .order("created_at", { ascending: false });
+
+      if (newLeadsError) throw newLeadsError;
+
+      // Get callback leads with callback_date less than 1 week old (within last 7 days)
+      // callback_date >= 7 days ago (to include all callback dates from the last 7 days)
+      const { data: callbackLeads, error: callbackLeadsError } = await supabase
+        .from("hr_leads")
+        .select("*")
+        .eq("assigned_staff_user_id", userId)
+        .not("callback_date", "is", null)
+        .gte("callback_date", sevenDaysAgo)
+        .order("callback_date", { ascending: true });
+
+      if (callbackLeadsError) throw callbackLeadsError;
+
+      // Get overdue leads: callback_date < today (past callback dates)
+      const todayStr = todayIST.toISOString().split("T")[0];
+      const { data: overdueLeads, error: overdueLeadsError } = await supabase
+        .from("hr_leads")
+        .select("*")
+        .eq("assigned_staff_user_id", userId)
+        .not("callback_date", "is", null)
+        .lt("callback_date", todayStr)
+        .gte("callback_date", sevenDaysAgo) // Only within last 7 days
+        .order("callback_date", { ascending: true });
+
+      if (overdueLeadsError) throw overdueLeadsError;
+
+      return {
+        newLeads: newLeads || [],
+        callbackLeads: callbackLeads || [],
+        overdueLeads: overdueLeads,
+      };
+    } catch (error) {
+      console.error("Error fetching daily task leads:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Get followup leads (call not picked) with attempt count and time-based filtering
+   * Only shows leads that are less than 1 week old (created in the last 7 days)
+   */
+  getFollowupLeads: async (userId: string) => {
+    try {
+      // Calculate 7 days ago in IST (to exclude leads older than 1 week)
+      const nowTime = new Date();
+      const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+      const todayISTTime = new Date(nowTime.getTime() + IST_OFFSET_MS);
+      const sevenDaysAgoIST = new Date(todayISTTime);
+      sevenDaysAgoIST.setUTCDate(sevenDaysAgoIST.getUTCDate() - 7);
+      const sevenDaysAgo = sevenDaysAgoIST.toISOString().split("T")[0];
+
+      // Get call not picked leads that are less than 1 week old (created in the last 7 days)
+      // created_at >= 7 days ago (to include all leads from the last 7 days, excluding older)
+      const { data: followupLeads, error: leadsError } = await supabase
+        .from("hr_leads")
+        .select("*")
+        .eq("assigned_staff_user_id", userId)
+        .eq("status", "call_not_picked")
+        .gte("created_at", `${sevenDaysAgo}T00:00:00`)
+        .order("created_at", { ascending: false });
+
+      if (leadsError) throw leadsError;
+
+      // All followup leads are less than 1 week old (created in the last 7 days)
+      const allFollowupLeads = followupLeads || [];
+
+      if (allFollowupLeads.length === 0) {
+        return [];
+      }
+
+      // Get all call tracking records for this staff with timestamps
+      // Count all calls made to each phone number (to track total attempts)
+      const { data: allCalls, error: callsError } = await supabase
+        .from("hr_call_tracking")
+        .select("phone, created_at, status")
+        .eq("staff_user_id", userId)
+        .order("created_at", { ascending: false });
+
+      if (callsError) {
+        console.error("Error fetching call tracking:", callsError);
+        return [];
+      }
+
+      // Group calls by phone number and get last call_not_picked call time
+      // Count only call_not_picked calls for attempt count
+      const callData: {
+        [phone: string]: {
+          count: number;
+          lastCallTime: Date | null;
+          lastCallNotPickedTime: Date | null;
+        };
+      } = {};
+      (allCalls || []).forEach((call) => {
+        const phone = call.phone;
+        if (!callData[phone]) {
+          callData[phone] = {
+            count: 0,
+            lastCallTime: null,
+            lastCallNotPickedTime: null,
+          };
+        }
+        // Track the most recent call time
+        if (!callData[phone].lastCallTime) {
+          callData[phone].lastCallTime = new Date(call.created_at);
+        }
+        // Count only call_not_picked calls for attempt count
+        if (call.status === "call_not_picked") {
+          callData[phone].count += 1;
+          // Track the most recent call_not_picked time
+          if (
+            !callData[phone].lastCallNotPickedTime ||
+            new Date(call.created_at) > callData[phone].lastCallNotPickedTime
+          ) {
+            callData[phone].lastCallNotPickedTime = new Date(call.created_at);
+          }
+        }
+      });
+
+      // Get current time in IST
+      const currentTime = new Date();
+      const IST_OFFSET_CURRENT = 5.5 * 60 * 60 * 1000;
+      const nowISTCurrent = new Date(
+        currentTime.getTime() + IST_OFFSET_CURRENT
+      );
+      // Get IST hours (0-23)
+      const currentHour = nowISTCurrent.getUTCHours();
+      // Get IST date (YYYY-MM-DD)
+      const currentDate = nowISTCurrent.toISOString().split("T")[0];
+
+      // Filter leads based on attempt count and time rules
+      const filteredLeads = (followupLeads || []).filter((lead) => {
+        const phoneData = callData[lead.phone];
+        if (!phoneData) return false; // No calls made yet
+
+        const attemptCount = phoneData.count;
+        // Use last call_not_picked time if available, otherwise use last call time
+        const lastCallTime =
+          phoneData.lastCallNotPickedTime || phoneData.lastCallTime;
+
+        if (!lastCallTime) return false;
+
+        // Calculate time difference in minutes
+        const timeDiffMinutes = Math.floor(
+          (currentTime.getTime() - lastCallTime.getTime()) / (1000 * 60)
+        );
+
+        // Apply time-based filtering rules
+        if (attemptCount === 1) {
+          // Show after 30 minutes
+          return timeDiffMinutes >= 30;
+        } else if (attemptCount === 2) {
+          // Show after 1 hour
+          return timeDiffMinutes >= 60;
+        } else if (attemptCount === 3) {
+          // Show in evening 4pm-6pm IST
+          return currentHour >= 16 && currentHour < 18;
+        } else if (attemptCount === 4) {
+          // Show next day morning 10am IST
+          const lastCallDateIST = new Date(
+            lastCallTime.getTime() + IST_OFFSET_CURRENT
+          );
+          const lastCallDateStr = lastCallDateIST.toISOString().split("T")[0];
+
+          // Calculate next day in IST
+          const nextDayIST = new Date(lastCallDateIST);
+          nextDayIST.setUTCDate(nextDayIST.getUTCDate() + 1);
+          const nextDayStr = nextDayIST.toISOString().split("T")[0];
+
+          // Check if current date is next day and time is after 10am
+          return currentDate === nextDayStr && currentHour >= 10;
+        } else if (attemptCount === 5) {
+          // Show next day evening 4pm-6pm IST
+          const lastCallDateIST = new Date(
+            lastCallTime.getTime() + IST_OFFSET_CURRENT
+          );
+          const lastCallDateStr = lastCallDateIST.toISOString().split("T")[0];
+
+          // Calculate next day in IST
+          const nextDayIST = new Date(lastCallDateIST);
+          nextDayIST.setUTCDate(nextDayIST.getUTCDate() + 1);
+          const nextDayStr = nextDayIST.toISOString().split("T")[0];
+
+          // Check if current date is next day and time is between 4pm-6pm
+          return (
+            currentDate === nextDayStr && currentHour >= 16 && currentHour < 18
+          );
+        } else if (attemptCount >= 6) {
+          // Always show for 6+ attempts (will have button to mark as not_reachable)
+          return true;
+        }
+
+        return false;
+      });
+
+      // Map filtered leads with attempt counts
+      const leadsWithAttempts = filteredLeads.map((lead: any) => ({
+        ...lead,
+        attemptCount: callData[lead.phone]?.count || 0,
+        lastCallTime:
+          callData[lead.phone]?.lastCallNotPickedTime ||
+          callData[lead.phone]?.lastCallTime ||
+          null,
+        isOverdue: false,
+      }));
+
+      return leadsWithAttempts;
+    } catch (error) {
+      console.error("Error fetching followup leads:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Mark lead as not reachable (for 6+ attempts)
+   */
+  markLeadAsNotReachable: async (leadId: string) => {
+    try {
+      const { data, error } = await supabase
+        .from("hr_leads")
+        .update({
+          status: "not_reachable",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", leadId)
+        .select()
+        .single();
+
+      if (error) throw error;
+      return data;
+    } catch (error) {
+      console.error("Error marking lead as not reachable:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Calculate and update daily working hours
+   * Triggers the database function to recalculate working hours for a specific date
+   */
+  updateDailyWorkingHours: async (userId: string, date: string) => {
+    try {
+      // Try using RPC function first (if database function exists)
+      const { data, error } = await supabase.rpc(
+        "calculate_daily_working_hours",
+        {
+          p_staff_user_id: userId,
+          p_date: date,
+        }
+      );
+
+      if (error) {
+        // If RPC function doesn't exist, manually calculate from attendance
+        console.warn(
+          "RPC function not available, calculating manually:",
+          error.message
+        );
+
+        const { data: attendanceData, error: attendanceError } = await supabase
+          .from("hr_staff_attendance")
+          .select("active_work_seconds")
+          .eq("staff_user_id", userId)
+          .gte("clock_in_time", `${date}T00:00:00`)
+          .lte("clock_in_time", `${date}T23:59:59`);
+
+        if (attendanceError) throw attendanceError;
+
+        const totalSeconds =
+          attendanceData?.reduce(
+            (sum, record) => sum + (record.active_work_seconds || 0),
+            0
+          ) || 0;
+        const activeHours = Math.round((totalSeconds / 3600.0) * 100) / 100;
+
+        // Update daily stats
+        const { error: updateError } = await supabase
+          .from("hr_staff_daily_stats")
+          .upsert(
+            {
+              staff_user_id: userId,
+              date: date,
+              active_work_hours: activeHours,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "staff_user_id,date" }
+          );
+
+        if (updateError) throw updateError;
+
+        return activeHours;
+      }
+
+      return data || 0;
+    } catch (error) {
+      console.error("Error updating daily working hours:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Get conformed leads with joining dates (for staff - only assigned leads)
+   */
+  getConformedLeads: async (
+    userId: string,
+    filter: "today" | "tomorrow" | "this_week" | "this_month"
+  ) => {
+    try {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      let startDate: Date;
+      let endDate: Date;
+
+      switch (filter) {
+        case "today":
+          startDate = new Date(today);
+          endDate = new Date(today);
+          endDate.setHours(23, 59, 59, 999);
+          break;
+        case "tomorrow":
+          startDate = new Date(today);
+          startDate.setDate(startDate.getDate() + 1);
+          endDate = new Date(startDate);
+          endDate.setHours(23, 59, 59, 999);
+          break;
+        case "this_week":
+          startDate = new Date(today);
+          const dayOfWeek = startDate.getDay();
+          const diff =
+            startDate.getDate() - dayOfWeek + (dayOfWeek === 0 ? -6 : 1); // Monday
+          startDate.setDate(diff);
+          startDate.setHours(0, 0, 0, 0);
+          endDate = new Date(startDate);
+          endDate.setDate(endDate.getDate() + 6);
+          endDate.setHours(23, 59, 59, 999);
+          break;
+        case "this_month":
+          startDate = new Date(today.getFullYear(), today.getMonth(), 1);
+          endDate = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+          endDate.setHours(23, 59, 59, 999);
+          break;
+        default:
+          startDate = new Date(today);
+          endDate = new Date(today);
+      }
+
+      const startDateStr = startDate.toISOString().split("T")[0];
+      const endDateStr = endDate.toISOString().split("T")[0];
+
+      const { data, error } = await supabase
+        .from("hr_leads")
+        .select("*")
+        .eq("assigned_staff_user_id", userId)
+        .eq("status", "conform")
+        .not("joining_date", "is", null)
+        .gte("joining_date", startDateStr)
+        .lte("joining_date", endDateStr)
+        .order("joining_date", { ascending: true });
+
+      if (error) throw error;
+      return data || [];
+    } catch (error) {
+      console.error("Error fetching conformed leads:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Bulk add leads (assigned to the current staff user)
+   */
+  bulkAddLeads: async (
+    userId: string,
+    phoneNumbers: string[],
+    source: string = "manual"
+  ) => {
+    try {
+      const leadsToInsert = phoneNumbers.map((phone) => ({
+        name: "Lead",
+        phone: phone.trim(),
+        source,
+        status: "new",
+        assigned_staff_user_id: userId,
+        created_at: new Date().toISOString(),
+      }));
+
+      const { data, error } = await supabase
+        .from("hr_leads")
+        .insert(leadsToInsert)
+        .select();
+
+      if (error) throw error;
+      return data || [];
+    } catch (error) {
+      console.error("Error bulk adding leads:", error);
+      throw error;
+    }
+  },
 };
 
 // =====================================================
@@ -753,144 +1561,6 @@ export const managerAPI = {
 
     if (error) throw error;
     return data;
-  },
-
-  /**
-   * Get staff with assignments
-   */
-  getStaffWithAssignments: async (managerId: string) => {
-    // Check if user is HR Manager or Admin
-    const { data: userData } = await supabase
-      .from("users")
-      .select("role")
-      .eq("id", managerId)
-      .single();
-
-    if (
-      !userData ||
-      (userData.role !== "hr_manager" && userData.role !== "admin")
-    ) {
-      throw new Error("Unauthorized: Only managers can access staff records");
-    }
-
-    // Get all HR staff
-    const { data: allStaff, error: allStaffError } = await supabase
-      .from("users")
-      .select("id, phone_number, name, email_id, role")
-      .eq("role", "hr_staff")
-      .order("name", { ascending: true });
-
-    if (allStaffError) throw allStaffError;
-
-    // Get staff assignments
-    const { data: assignments, error: assignmentsError } = await supabase
-      .from("hr_staff_assignments")
-      .select("*")
-      .eq("hr_manager_user_id", managerId)
-      .order("assigned_at", { ascending: false });
-
-    if (assignmentsError) throw assignmentsError;
-
-    // Merge staff with their assignments
-    const records =
-      allStaff?.map((staff) => {
-        const assignment = assignments?.find(
-          (item) => item.hr_staff_user_id === staff.id
-        );
-        return {
-          ...staff,
-          assignmentId: assignment?.id ?? null,
-          assignedAt: assignment?.assigned_at ?? null,
-          is_active: assignment?.is_active ?? true, // Default to true if no assignment
-        };
-      }) || [];
-
-    return records;
-  },
-
-  /**
-   * Update staff active status
-   */
-  updateStaffStatus: async (
-    managerId: string,
-    staffId: string,
-    isActive: boolean
-  ) => {
-    // Check if assignment exists
-    const { data: existingAssignment } = await supabase
-      .from("hr_staff_assignments")
-      .select("id")
-      .eq("hr_manager_user_id", managerId)
-      .eq("hr_staff_user_id", staffId)
-      .maybeSingle();
-
-    if (existingAssignment) {
-      // Update existing assignment
-      const { data, error } = await supabase
-        .from("hr_staff_assignments")
-        .update({ is_active: isActive })
-        .eq("id", existingAssignment.id)
-        .select()
-        .single();
-
-      if (error) throw error;
-      return data;
-    } else {
-      // Create new assignment
-      const { data, error } = await supabase
-        .from("hr_staff_assignments")
-        .insert([
-          {
-            hr_manager_user_id: managerId,
-            hr_staff_user_id: staffId,
-            is_active: isActive,
-            assigned_at: new Date().toISOString(),
-          },
-        ])
-        .select()
-        .single();
-
-      if (error) throw error;
-      return data;
-    }
-  },
-
-  /**
-   * Bulk add leads
-   */
-  bulkAddLeads: async (
-    phoneNumbers: string[],
-    source: string = "manual",
-    assignToStaffId?: string
-  ) => {
-    const leads = phoneNumbers.map((phone) => ({
-      name: "Lead", // Default name to satisfy NOT NULL constraint
-      phone: phone.trim(),
-      source: source,
-      status: "new",
-      assigned_staff_user_id: assignToStaffId || null,
-      created_at: new Date().toISOString(),
-    }));
-
-    const { data, error } = await supabase
-      .from("hr_leads")
-      .insert(leads)
-      .select();
-
-    if (error) throw error;
-    return data;
-  },
-
-  /**
-   * Delete a lead
-   */
-  deleteLead: async (leadId: string) => {
-    const { error } = await supabase
-      .from("hr_leads")
-      .delete()
-      .eq("id", leadId);
-
-    if (error) throw error;
   },
 
   /**
@@ -936,31 +1606,57 @@ export const managerAPI = {
   },
 
   /**
-   * Get all leads with filters (without join)
+   * Get all leads with filters and pagination
    */
-  getAllLeads: async (filters: any = {}) => {
+  getAllLeads: async (
+    filters: any = {},
+    page: number = 1,
+    limit: number = 20
+  ) => {
     let query = supabase
       .from("hr_leads")
-      .select("*")
+      .select("*", { count: "exact" })
       .order("created_at", { ascending: false });
 
+    // Support single status or array of statuses
     if (filters.status) {
-      query = query.eq("status", filters.status);
+      if (Array.isArray(filters.status) && filters.status.length > 0) {
+        query = query.in("status", filters.status);
+      } else if (typeof filters.status === "string") {
+        query = query.eq("status", filters.status);
+      }
     }
 
+    // Support single staffId or array of staffIds
     if (filters.staffId) {
-      query = query.eq("assigned_staff_user_id", filters.staffId);
+      if (Array.isArray(filters.staffId) && filters.staffId.length > 0) {
+        query = query.in("assigned_staff_user_id", filters.staffId);
+      } else if (typeof filters.staffId === "string") {
+        query = query.eq("assigned_staff_user_id", filters.staffId);
+      }
     }
 
-    if (filters.search) {
+    // Server-side search
+    if (filters.search && filters.search.trim()) {
       query = query.or(
-        `name.ilike.%${filters.search}%,phone.ilike.%${filters.search}%`
+        `name.ilike.%${filters.search.trim()}%,phone.ilike.%${filters.search.trim()}%`
       );
     }
 
-    const { data, error } = await query;
+    // Apply pagination
+    const from = (page - 1) * limit;
+    const to = from + limit - 1;
+    query = query.range(from, to);
+
+    const { data, error, count } = await query;
     if (error) throw error;
-    return data || [];
+    return {
+      data: data || [],
+      total: count || 0,
+      page,
+      limit,
+      hasMore: count ? from + (data?.length || 0) < count : false,
+    };
   },
 
   /**
@@ -1012,6 +1708,24 @@ export const managerAPI = {
     const { data, error } = await query;
     if (error) throw error;
     return data || [];
+  },
+
+  /**
+   * Get team daily stats for a specific date
+   */
+  getTeamDailyStatsForDate: async (date: string) => {
+    try {
+      const { data, error } = await supabase
+        .from("hr_staff_daily_stats")
+        .select("*")
+        .eq("date", date);
+
+      if (error) throw error;
+      return data || [];
+    } catch (error) {
+      console.error("Error getting team daily stats for date:", error);
+      throw error;
+    }
   },
 
   /**
@@ -1134,143 +1848,272 @@ export const managerAPI = {
     if (error) throw error;
     return data || [];
   },
-};
-
-// =====================================================
-// UTILITY FUNCTIONS
-// =====================================================
-
-/**
- * Get duration in seconds from start time
- */
-function getDuration(clockInTime: string): number {
-  const now = new Date();
-  const startTime = new Date(clockInTime);
-  return Math.floor((now.getTime() - startTime.getTime()) / 1000);
-}
-
-/**
- * Format duration in seconds to readable string
- */
-export function formatDuration(seconds: number): string {
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const secs = seconds % 60;
-
-  if (hours > 0) {
-    return `${hours}h ${minutes}m`;
-  } else if (minutes > 0) {
-    return `${minutes}m ${secs}s`;
-  } else {
-    return `${secs}s`;
-  }
-}
-
-/**
- * Format phone number
- */
-export function formatPhoneNumber(phone: string): string {
-  const cleaned = phone.replace(/\D/g, "");
-  if (cleaned.startsWith("971")) {
-    return `+${cleaned.slice(0, 3)}-${cleaned.slice(3, 5)}-${cleaned.slice(
-      5,
-      8
-    )}-${cleaned.slice(8)}`;
-  }
-  return phone;
-}
-
-/**
- * Calculate conversion rate
- */
-export function calculateConversionRate(
-  successful: number,
-  total: number
-): number {
-  if (total === 0) return 0;
-  return Math.round((successful / total) * 100);
-}
-
-/**
- * Get status color
- */
-export function getStatusColor(status: string): string {
-  const colors: Record<string, string> = {
-    joined: "#10B981",
-    hot_lead: "#F59E0B",
-    cold_lead: "#9003fc",
-    callback: "#8B5CF6",
-    conform: "#2ca628",
-    not_interested: "#EF4444",
-    call_not_picked: "#EF4444",
-    new: "#3B82F6",
-  };
-  return colors[status] || "#6B7280";
-}
-
-// Re-export timezone-aware date utilities
-export {
-  getTodayDateString,
-  getTodayIST,
-  getTodayStartIST,
-  getTodayEndIST,
-  formatDateForDB,
-  formatDateForDisplay,
-  formatDateTimeForDisplay,
-  formatDurationHHMMSS,
-  getDateRange,
-  isToday,
-} from "../lib/dateUtils";
-
-export default {
-  auth: authAPI,
-  staff: staffAPI,
-  manager: managerAPI,
-  utils: {
-    formatDuration,
-    formatPhoneNumber,
-    calculateConversionRate,
-    getStatusColor,
-  },
-};
-
-
-    if (error) throw error;
-  },
 
   /**
-   * Get all targets
+   * Get staff with assignments
    */
-  getAllTargets: async (activeOnly: boolean = true) => {
-    let query = supabase
-      .from("hr_staff_targets")
-      .select("*")
-      .order("end_date", { ascending: true });
+  getStaffWithAssignments: async (managerId: string) => {
+    try {
+      // Get manager info to verify authorization
+      const { data: managerData, error: managerError } = await supabase
+        .from("users")
+        .select("role")
+        .eq("id", managerId)
+        .single();
 
-    if (activeOnly) {
-      const today = new Date().toISOString().split("T")[0];
-      query = query.gte("end_date", today);
+      if (managerError) throw managerError;
+
+      if (!["hr_manager", "admin"].includes(managerData.role)) {
+        throw new Error("Access denied. Manager role required.");
+      }
+
+      // Get all HR staff
+      const { data: staff, error: staffError } = await supabase
+        .from("users")
+        .select("id, name, email_id, phone_number, role")
+        .eq("role", "hr_staff")
+        .order("name", { ascending: true });
+
+      if (staffError) throw staffError;
+
+      // Get assignments for this manager
+      const { data: assignments, error: assignmentsError } = await supabase
+        .from("hr_staff_assignments")
+        .select("*")
+        .eq("hr_manager_user_id", managerId);
+
+      if (assignmentsError) throw assignmentsError;
+
+      // Merge staff with assignments
+      const staffWithAssignments = (staff || []).map((s) => {
+        const assignment = (assignments || []).find(
+          (a) => a.hr_staff_user_id === s.id
+        );
+
+        return {
+          ...s,
+          assignmentId: assignment?.id || null,
+          assignedAt: assignment?.assigned_at || null,
+          is_active: assignment?.is_active ?? true, // Default to active if no assignment
+        };
+      });
+
+      return staffWithAssignments;
+    } catch (error) {
+      console.error("Error getting staff with assignments:", error);
+      throw error;
     }
-
-    const { data, error } = await query;
-    if (error) throw error;
-    return data || [];
   },
 
   /**
-   * Get joining calendar (without join)
+   * Update staff status (activate/deactivate)
    */
-  getJoiningCalendar: async (startDate: string, endDate: string) => {
-    const { data, error } = await supabase
-      .from("hr_leads")
-      .select("*")
-      .not("joining_date", "is", null)
-      .gte("joining_date", startDate)
-      .lte("joining_date", endDate)
-      .order("joining_date", { ascending: true });
+  updateStaffStatus: async (
+    managerId: string,
+    staffId: string,
+    isActive: boolean
+  ) => {
+    try {
+      // Check if assignment exists
+      const { data: existingAssignment, error: checkError } = await supabase
+        .from("hr_staff_assignments")
+        .select("*")
+        .eq("hr_manager_user_id", managerId)
+        .eq("hr_staff_user_id", staffId)
+        .maybeSingle();
 
-    if (error) throw error;
-    return data || [];
+      if (checkError) throw checkError;
+
+      if (existingAssignment) {
+        // Update existing assignment
+        const { data, error } = await supabase
+          .from("hr_staff_assignments")
+          .update({ is_active: isActive })
+          .eq("id", existingAssignment.id)
+          .select()
+          .single();
+
+        if (error) throw error;
+        return data;
+      } else {
+        // Create new assignment
+        const { data, error } = await supabase
+          .from("hr_staff_assignments")
+          .insert([
+            {
+              hr_manager_user_id: managerId,
+              hr_staff_user_id: staffId,
+              is_active: isActive,
+              assigned_at: new Date().toISOString(),
+            },
+          ])
+          .select()
+          .single();
+
+        if (error) throw error;
+        return data;
+      }
+    } catch (error) {
+      console.error("Error updating staff status:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Bulk add leads
+   */
+  bulkAddLeads: async (
+    phoneNumbers: string[],
+    source: string = "manual",
+    assignToStaffId?: string | null
+  ) => {
+    try {
+      const leadsToInsert = phoneNumbers.map((phone) => ({
+        name: "Lead", // Default name to satisfy NOT NULL constraint
+        phone: phone.trim(),
+        source,
+        status: "new",
+        assigned_staff_user_id: assignToStaffId || null,
+        created_at: new Date().toISOString(),
+      }));
+
+      const { data, error } = await supabase
+        .from("hr_leads")
+        .insert(leadsToInsert)
+        .select();
+
+      if (error) throw error;
+      return data || [];
+    } catch (error) {
+      console.error("Error bulk adding leads:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Delete lead
+   */
+  /**
+   * Update a lead (for managers)
+   */
+  updateLead: async (leadId: string, updateData: any) => {
+    try {
+      const dataToUpdate: any = {
+        updated_at: new Date().toISOString(),
+      };
+
+      // Only include fields that are provided
+      if (updateData.name !== undefined) dataToUpdate.name = updateData.name;
+      if (updateData.phone !== undefined) dataToUpdate.phone = updateData.phone;
+      if (updateData.status !== undefined)
+        dataToUpdate.status = updateData.status;
+      if (updateData.source !== undefined)
+        dataToUpdate.source = updateData.source;
+      if (updateData.callback_date !== undefined)
+        dataToUpdate.callback_date = updateData.callback_date;
+      if (updateData.joining_date !== undefined)
+        dataToUpdate.joining_date = updateData.joining_date;
+      if (updateData.notes !== undefined) dataToUpdate.notes = updateData.notes; // Allow empty notes
+      if (updateData.assigned_staff_user_id !== undefined) {
+        dataToUpdate.assigned_staff_user_id = updateData.assigned_staff_user_id;
+      }
+
+      const { data, error } = await supabase
+        .from("hr_leads")
+        .update(dataToUpdate)
+        .eq("id", leadId)
+        .select()
+        .single();
+
+      if (error) throw error;
+      return data;
+    } catch (error) {
+      console.error("Error updating lead:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Delete a lead
+   */
+  deleteLead: async (leadId: string) => {
+    try {
+      const { error } = await supabase
+        .from("hr_leads")
+        .delete()
+        .eq("id", leadId);
+
+      if (error) throw error;
+      return { success: true };
+    } catch (error) {
+      console.error("Error deleting lead:", error);
+      throw error;
+    }
+  },
+
+  /**
+   * Get all conformed leads with joining dates (for manager - all staff's leads)
+   */
+  getConformedLeads: async (
+    filter: "today" | "tomorrow" | "this_week" | "this_month"
+  ) => {
+    try {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      let startDate: Date;
+      let endDate: Date;
+
+      switch (filter) {
+        case "today":
+          startDate = new Date(today);
+          endDate = new Date(today);
+          endDate.setHours(23, 59, 59, 999);
+          break;
+        case "tomorrow":
+          startDate = new Date(today);
+          startDate.setDate(startDate.getDate() + 1);
+          endDate = new Date(startDate);
+          endDate.setHours(23, 59, 59, 999);
+          break;
+        case "this_week":
+          startDate = new Date(today);
+          const dayOfWeek = startDate.getDay();
+          const diff =
+            startDate.getDate() - dayOfWeek + (dayOfWeek === 0 ? -6 : 1); // Monday
+          startDate.setDate(diff);
+          startDate.setHours(0, 0, 0, 0);
+          endDate = new Date(startDate);
+          endDate.setDate(endDate.getDate() + 6);
+          endDate.setHours(23, 59, 59, 999);
+          break;
+        case "this_month":
+          startDate = new Date(today.getFullYear(), today.getMonth(), 1);
+          endDate = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+          endDate.setHours(23, 59, 59, 999);
+          break;
+        default:
+          startDate = new Date(today);
+          endDate = new Date(today);
+      }
+
+      const startDateStr = startDate.toISOString().split("T")[0];
+      const endDateStr = endDate.toISOString().split("T")[0];
+
+      const { data, error } = await supabase
+        .from("hr_leads")
+        .select("*")
+        .eq("status", "conform")
+        .not("joining_date", "is", null)
+        .gte("joining_date", startDateStr)
+        .lte("joining_date", endDateStr)
+        .order("joining_date", { ascending: true });
+
+      if (error) throw error;
+      return data || [];
+    } catch (error) {
+      console.error("Error fetching conformed leads:", error);
+      throw error;
+    }
   },
 };
 
@@ -1346,19 +2189,41 @@ export function getStatusColor(status: string): string {
   return colors[status] || "#6B7280";
 }
 
-// Re-export timezone-aware date utilities
-export {
-  getTodayDateString,
-  getTodayIST,
-  getTodayStartIST,
-  getTodayEndIST,
-  formatDateForDB,
-  formatDateForDisplay,
-  formatDateTimeForDisplay,
-  formatDurationHHMMSS,
-  getDateRange,
-  isToday,
-} from "../lib/dateUtils";
+/**
+ * Format hours to readable string (e.g., "8h 30m" or "45m")
+ */
+export function formatHours(hours: number): string {
+  const h = Math.floor(hours);
+  const m = Math.floor((hours - h) * 60);
+  if (h > 0) {
+    return `${h}h ${m}m`;
+  }
+  return `${m}m`;
+}
+
+/**
+ * Get today's date string
+ */
+export function getTodayDateString(): string {
+  return new Date().toISOString().split("T")[0];
+}
+
+/**
+ * Get date range
+ */
+export function getDateRange(days: number): {
+  startDate: string;
+  endDate: string;
+} {
+  const endDate = new Date();
+  const startDate = new Date();
+  startDate.setDate(startDate.getDate() - days);
+
+  return {
+    startDate: startDate.toISOString().split("T")[0],
+    endDate: endDate.toISOString().split("T")[0],
+  };
+}
 
 export default {
   auth: authAPI,
@@ -1369,5 +2234,8 @@ export default {
     formatPhoneNumber,
     calculateConversionRate,
     getStatusColor,
+    formatHours,
+    getTodayDateString,
+    getDateRange,
   },
 };

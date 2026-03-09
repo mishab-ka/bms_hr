@@ -19,6 +19,8 @@ interface LeadCardProps {
     status: string;
     source?: string;
     callback_date?: string;
+    notes?: string;
+    created_at?: string;
   };
   onPress?: () => void;
   onCall?: () => void;
@@ -53,12 +55,45 @@ export default function LeadCard({
     }
   };
 
+  const getLeadAge = (createdAt?: string): string => {
+    if (!createdAt) return "";
+
+    try {
+      const createdDate = new Date(createdAt);
+      const now = new Date();
+      const diffTime = Math.abs(now.getTime() - createdDate.getTime());
+      const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+
+      if (diffDays === 0) {
+        return "Today";
+      } else if (diffDays === 1) {
+        return "1 day old";
+      } else if (diffDays < 7) {
+        return `${diffDays} days old`;
+      } else if (diffDays < 30) {
+        const weeks = Math.floor(diffDays / 7);
+        return weeks === 1 ? "1 week old" : `${weeks} weeks old`;
+      } else if (diffDays < 365) {
+        const months = Math.floor(diffDays / 30);
+        return months === 1 ? "1 month old" : `${months} months old`;
+      } else {
+        const years = Math.floor(diffDays / 365);
+        return years === 1 ? "1 year old" : `${years} years old`;
+      }
+    } catch (error) {
+      return "";
+    }
+  };
+
   const handleWhatsApp = () => {
     if (onWhatsApp) {
       onWhatsApp();
     } else {
       const phoneNumber = lead.phone.replace(/[^0-9]/g, "");
-      Linking.openURL(`whatsapp://send?phone=${phoneNumber}`);
+      const message = encodeURIComponent(
+        "Hi sir, I am calling from Tawaaq Fleet hiring team. We have exciting job opportunities available. Would you be interested in learning more?"
+      );
+      Linking.openURL(`whatsapp://send?phone=${phoneNumber}&text=${message}`);
     }
   };
 
@@ -100,6 +135,18 @@ export default function LeadCard({
                   color={colors.textSecondary}
                 />
                 <Text style={styles.source}>{lead.source}</Text>
+              </View>
+            )}
+            {lead.created_at && (
+              <View style={styles.ageContainer}>
+                <Ionicons
+                  name="time-outline"
+                  size={14}
+                  color={colors.warning}
+                />
+                <Text style={styles.ageText}>
+                  {getLeadAge(lead.created_at)}
+                </Text>
               </View>
             )}
           </View>
@@ -221,6 +268,17 @@ const styles = StyleSheet.create({
     color: colors.textSecondary,
     marginLeft: 6,
     textTransform: "capitalize",
+  },
+  ageContainer: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: 4,
+  },
+  ageText: {
+    fontSize: 13,
+    color: colors.warning,
+    marginLeft: 6,
+    fontWeight: "500",
   },
   statusBadge: {
     alignSelf: "flex-start",

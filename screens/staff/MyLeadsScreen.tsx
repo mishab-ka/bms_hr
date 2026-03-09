@@ -11,6 +11,7 @@ import {
   Modal,
   ScrollView,
   StatusBar,
+  Linking,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
@@ -37,46 +38,120 @@ export default function MyLeadsScreen({
   const [dateFilter, setDateFilter] = useState("");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(true);
+  const [totalLeads, setTotalLeads] = useState(0);
   const [selectedLead, setSelectedLead] = useState<any>(null);
   const [showCallModal, setShowCallModal] = useState(false);
   const [showFilterModal, setShowFilterModal] = useState(false);
 
   useEffect(() => {
-    loadLeads();
+    loadLeads(true);
   }, []);
 
   useEffect(() => {
-    filterLeads();
-  }, [search, statusFilter, priorityFilter, dateFilter, leads]);
+    // Debounce search to avoid too many API calls
+    const searchTimeout = setTimeout(
+      () => {
+        // When search or filters change, reset pagination and reload from server
+        setPage(1);
+        setHasMore(true);
+        loadLeads(true);
+      },
+      search ? 500 : 0
+    ); // 500ms debounce for search, immediate for other filters
 
-  const loadLeads = async () => {
+    return () => clearTimeout(searchTimeout);
+  }, [search, statusFilter, priorityFilter, dateFilter]);
+
+  const loadLeads = async (reset: boolean = false) => {
     try {
-      const data = await staffAPI.getMyLeads(user.id, {});
-      setLeads(data);
-      setFilteredLeads(data);
+      const currentPage = reset ? 1 : page;
+      const filters: any = {};
+
+      // Apply server-side search if search text is provided
+      if (search && search.trim()) {
+        filters.search = search.trim();
+      }
+
+      // Apply server-side status filter if provided
+      if (statusFilter) {
+        filters.status = statusFilter;
+      }
+
+      // For priority and date filters, we'll do client-side filtering
+      // since they require complex logic that's easier to handle client-side
+      const result = await staffAPI.getMyLeads(
+        user.id,
+        filters,
+        currentPage,
+        20
+      );
+
+      // Deduplicate by ID to prevent duplicate keys
+      const deduplicateLeads = (existing: any[], newItems: any[]) => {
+        const existingIds = new Set(existing.map((item) => item.id));
+        const uniqueNewItems = newItems.filter(
+          (item) => !existingIds.has(item.id)
+        );
+        return [...existing, ...uniqueNewItems];
+      };
+
+      if (reset) {
+        setLeads(result.data);
+        setPage(2);
+        setHasMore(result.hasMore);
+        setTotalLeads(result.total);
+        // Apply client-side filters for priority and date (if any)
+        if (priorityFilter || dateFilter) {
+          filterLeadsFromData(result.data);
+        } else {
+          setFilteredLeads(result.data);
+        }
+      } else {
+        setLeads((prev) => {
+          const merged = deduplicateLeads(prev, result.data);
+          // Apply client-side filters for priority and date (if any)
+          if (priorityFilter || dateFilter) {
+            filterLeadsFromData(merged);
+          } else {
+            setFilteredLeads(merged);
+          }
+          return merged;
+        });
+        setPage((prev) => prev + 1);
+        setHasMore(result.hasMore);
+      }
     } catch (error: any) {
       console.error("Error loading leads:", error);
       Alert.alert("Error", "Failed to load leads");
     } finally {
       setLoading(false);
       setRefreshing(false);
+      setLoadingMore(false);
     }
   };
 
-  const filterLeads = () => {
-    let filtered = leads;
-
-    if (search) {
-      filtered = filtered.filter(
-        (lead) =>
-          lead.name?.toLowerCase().includes(search.toLowerCase()) ||
-          lead.phone?.includes(search)
-      );
+  const loadMore = () => {
+    // Only load more if:
+    // 1. Not currently loading
+    // 2. Has more data
+    // 3. No client-side only filters (priority/date) are active
+    // Note: Search and status filter work with pagination on server-side
+    if (!loadingMore && hasMore && !priorityFilter && !dateFilter) {
+      setLoadingMore(true);
+      loadLeads(false);
     }
+  };
 
-    if (statusFilter) {
-      filtered = filtered.filter((lead) => lead.status === statusFilter);
-    }
+  const filterLeadsFromData = (dataToFilter: any[]) => {
+    let filtered = dataToFilter;
+
+    // Note: Search is now handled server-side, so we don't filter by search here
+    // Status filter is also handled server-side when active
+
+    // Only apply client-side filters for priority and date
 
     if (priorityFilter) {
       if (priorityFilter === "high") {
@@ -146,7 +221,9 @@ export default function MyLeadsScreen({
 
   const onRefresh = () => {
     setRefreshing(true);
-    loadLeads();
+    setPage(1);
+    setHasMore(true);
+    loadLeads(true);
   };
 
   const handleLeadPress = (lead: any) => {
@@ -157,7 +234,24 @@ export default function MyLeadsScreen({
   const handleCallSaved = () => {
     setShowCallModal(false);
     setSelectedLead(null);
-    loadLeads();
+    setPage(1);
+    setHasMore(true);
+    loadLeads(true);
+  };
+
+  const handleWhatsApp = (lead: any) => {
+    const phoneNumber = lead.phone.replace(/[^0-9]/g, "");
+    const name = lead.name;
+    let finalname = "";
+    if (name === "Lead") {
+      finalname = "Sir";
+    } else {
+      finalname = name;
+    }
+    const message = encodeURIComponent(
+      `Hi ${finalname}, I'm calling from Tawaaq Fleet HR team regarding your application.`
+    );
+    Linking.openURL(`whatsapp://send?phone=${phoneNumber}&text=${message}`);
   };
 
   const clearFilters = () => {
@@ -249,7 +343,11 @@ export default function MyLeadsScreen({
             <View>
               <Text style={styles.title}>My Leads</Text>
               <Text style={styles.subtitle}>
-                {filteredLeads.length} leads total
+                {search || statusFilter
+                  ? `${totalLeads || filteredLeads.length} leads found`
+                  : priorityFilter || dateFilter
+                  ? `${filteredLeads.length} leads`
+                  : `${totalLeads || filteredLeads.length} leads total`}
               </Text>
             </View>
             <TouchableOpacity
@@ -348,17 +446,33 @@ export default function MyLeadsScreen({
         {/* Leads List */}
         <FlatList
           data={filteredLeads}
-          keyExtractor={(item) => item.id}
+          keyExtractor={(item, index) => item?.id || `lead-${index}`}
           renderItem={({ item }) => (
             <LeadCard
               lead={item}
               onPress={() => handleLeadPress(item)}
               onCall={() => handleLeadPress(item)}
+              onWhatsApp={() => handleWhatsApp(item)}
             />
           )}
           contentContainerStyle={styles.list}
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={onRefresh} />
+          }
+          onEndReached={loadMore}
+          onEndReachedThreshold={0.5}
+          ListFooterComponent={
+            loadingMore ? (
+              <View style={styles.loadMoreContainer}>
+                <Text style={styles.loadMoreText}>Loading more leads...</Text>
+              </View>
+            ) : hasMore && !priorityFilter && !dateFilter ? (
+              <View style={styles.loadMoreContainer}>
+                <Text style={styles.loadMoreText}>
+                  Scroll down to load more
+                </Text>
+              </View>
+            ) : null
           }
           ListEmptyComponent={
             <View style={styles.emptyContainer}>
@@ -825,6 +939,16 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: colors.textSecondary,
     textAlign: "center",
+  },
+  loadMoreContainer: {
+    paddingVertical: spacing.lg,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  loadMoreText: {
+    fontSize: 14,
+    color: colors.textSecondary,
+    fontWeight: "500",
   },
 
   // Filter Modal Styles
